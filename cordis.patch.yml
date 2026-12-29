@@ -1,0 +1,11 @@
+# 通用必读门：只插入本插件自己的一行，不覆盖任何随附包。
+#
+# 这里只保留全局的单次注入上限。每个会话的用户指定文档、Agent 补充文档、禁用
+# 状态和启用开关都保存在 profile 的 required-reading/records.json 中，互不共享。
+# 项目根目录自动取当前会话所属的 DSH 工作区，不在这里配置。安装本身不会让任何
+# 会话生效：每个会话的开关默认关闭，用户必须在面板里手动打开。
+- insert:
+    - id: required-reading
+      name: '@local/dsh-required-reading'
+      config:
+        maxTotalBytes: 262144

@@ -1,0 +1,41 @@
+{
+  "name": "@local/dsh-required-reading",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "通用 DSH 必读门：每个会话独立保存自己的清单、开关和禁用标记，子代理不继承父代理状态，主代理须在派生前为每个子代理明确选择是否启用并指定独立清单；支持 @ 文件查找、系统文件对话框、一键在 DSH 右侧查看文档、单文档禁用、校准后的逐文档与合计 token 估算和强制阅读。",
+  "engines": {
+    "dsh": ">=0.4.0-alpha.1"
+  },
+  "exports": {
+    ".": "./src/index.js",
+    "./client": "./client.js",
+    "./icon": "./icon.svg",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
+      ]
+    }
+  }
+}
