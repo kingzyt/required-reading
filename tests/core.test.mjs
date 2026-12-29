@@ -6,6 +6,7 @@ import test from 'node:test'
 import {
   DEFAULT_MAX_TOTAL_BYTES,
   ERROR_CODE,
+  PROJECTION_VERSION,
   canonicalPathKey,
   createProjectionDefinition,
   evaluateSession,
@@ -56,6 +57,11 @@ test('configuration normalizes user and agent document lists and drops the old p
   assert.equal('projectRoots' in options, false)
   assert.equal(options.maxTotalBytes, 4096)
   assert.equal(normalizeOptions({}).maxTotalBytes, DEFAULT_MAX_TOTAL_BYTES)
+})
+
+test('projection version changes whenever receipt-folding semantics change', () => {
+  assert.equal(PROJECTION_VERSION, 2)
+  assert.equal(createProjectionDefinition().stateVersion, 2)
 })
 
 test('a Session is inactive by default even when required documents are pending', () => {

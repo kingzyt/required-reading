@@ -10,9 +10,15 @@ import { readFileSync, realpathSync, statSync } from 'node:fs'
 import path from 'node:path'
 
 export const SOURCE_KIND = 'required-reading'
-/** Session-projection key. Changing the state shape requires bumping PROJECTION_VERSION. */
+/**
+ * Session-projection key. Bump PROJECTION_VERSION whenever the state shape or
+ * receipt-folding semantics change: DSH may otherwise reuse a persisted
+ * checkpoint produced by the older rules instead of refolding from the log.
+ * Version 2 invalidates version-1 checkpoints from before exact surface-range
+ * handling and the rule that unrelated tool-result pruning keeps receipts.
+ */
 export const PROJECTION_KEY = 'requiredReadingGate'
-export const PROJECTION_VERSION = 1
+export const PROJECTION_VERSION = 2
 export const ERROR_CODE = 'ERR_REQUIRED_READING_PENDING'
 export const DEFAULT_MAX_TOTAL_BYTES = 256 * 1024
 export const MAX_TOTAL_BYTES = 4 * 1024 * 1024

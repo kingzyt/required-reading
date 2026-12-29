@@ -386,6 +386,87 @@ test('compaction resets the gate and the next pre-step injects current content a
   assert.equal(third.messages.length, 2)
 })
 
+test('automatic full compaction re-injects document changes before the next request and re-locks later edits', async () => {
+  const h = await harness({ enabled: true, projectRoots: [root], documents: ['guide.md'], maxTotalBytes: 4096 })
+  const first = await h.preStep([userMessage('first')])
+  const firstReading = h.commitMessage(first.messages.at(-1))
+  assert.equal(h.guard({ name: 'bash' }), undefined)
+
+  writeFileSync(docPath, 'guide body changed during automatic compaction\n', 'utf8')
+  const compactionId = 'auto-compaction-test'
+  h.commitCompaction('compaction/start', { compactionId, turn: 1 })
+  assert.equal(h.guard({ name: 'bash' }).info.code, ERROR_CODE, 'starting compaction clears the old receipt immediately')
+  h.commitCompaction('compaction/summary', {
+    compactionId,
+    shadowedRange: { start: firstReading.seq, end: firstReading.seq },
+    shadowedSeqs: [firstReading.seq],
+    shadowedTokenCount: 1,
+  })
+  h.commit('user/message', userMessage('automatic summary replacement', 'auto-summary'), {
+    surfaceOp: { op: 'replace', startSeq: firstReading.seq, endSeq: firstReading.seq },
+    sourceEventSeqs: [firstReading.seq],
+  })
+  h.commitCompaction('compaction/end', { compactionId, turn: 1 })
+
+  let state = await h.getState()
+  assert.equal(state.body.session.items[0].status, 'pending')
+  assert.equal(h.guard({ name: 'bash' }).info.code, ERROR_CODE)
+  const afterCompaction = await h.preStep([userMessage('continue after auto compaction', 'after-auto')])
+  assert.equal(afterCompaction.messages.length, 2)
+  assert.ok(afterCompaction.messages[1].content.some(block => block.type === 'text' && block.text === 'guide body changed during automatic compaction\n'))
+  assert.equal(h.guard({ name: 'bash' }).info.code, ERROR_CODE, 'the old receipt stays invalid until the re-injected message commits')
+  h.commitMessage(afterCompaction.messages[1])
+  assert.equal(h.guard({ name: 'bash' }), undefined)
+
+  writeFileSync(docPath, 'guide body changed again after automatic compaction\n', 'utf8')
+  assert.equal(h.guard({ name: 'bash' }).info.code, ERROR_CODE)
+  state = await h.getState()
+  assert.equal(state.body.session.items[0].status, 'changed')
+  const afterChange = await h.preStep([userMessage('continue after file change', 'after-change')])
+  assert.equal(afterChange.messages.length, 2)
+  assert.ok(afterChange.messages[1].content.some(block => block.type === 'text' && block.text === 'guide body changed again after automatic compaction\n'))
+  h.commitMessage(afterChange.messages[1])
+  assert.equal(h.guard({ name: 'bash' }), undefined)
+})
+
+test('manual full compaction follows the same receipt invalidation and document-change refresh', async () => {
+  const h = await harness({ enabled: true, projectRoots: [root], documents: ['guide.md'], maxTotalBytes: 4096 })
+  const first = await h.preStep([userMessage('first')])
+  const firstReading = h.commitMessage(first.messages.at(-1))
+  writeFileSync(docPath, 'guide body changed during manual compaction\n', 'utf8')
+  const compactionId = 'manual-compaction-test'
+  const sourceCommandId = 'command-compact-test'
+
+  h.commitCompaction('compaction/start', { compactionId, sourceCommandId, turn: null })
+  h.commitCompaction('compaction/summary', {
+    compactionId,
+    sourceCommandId,
+    shadowedRange: { start: firstReading.seq, end: firstReading.seq },
+    shadowedSeqs: [firstReading.seq],
+    shadowedTokenCount: 1,
+  })
+  h.commit('user/message', userMessage('manual summary replacement', 'manual-summary'), {
+    surfaceOp: { op: 'replace', startSeq: firstReading.seq, endSeq: firstReading.seq },
+    sourceEventSeqs: [firstReading.seq],
+  })
+  h.commitCompaction('compaction/end', { compactionId, sourceCommandId, turn: null })
+
+  assert.equal((await h.getState()).body.session.items[0].status, 'pending')
+  const afterCompaction = await h.preStep([userMessage('continue after manual compaction', 'after-manual')])
+  assert.equal(afterCompaction.messages.length, 2)
+  assert.ok(afterCompaction.messages[1].content.some(block => block.type === 'text' && block.text === 'guide body changed during manual compaction\n'))
+  h.commitMessage(afterCompaction.messages[1])
+  assert.equal(h.guard({ name: 'bash' }), undefined)
+
+  writeFileSync(docPath, 'guide body changed again after manual compaction\n', 'utf8')
+  assert.equal(h.guard({ name: 'bash' }).info.code, ERROR_CODE)
+  assert.equal((await h.getState()).body.session.items[0].status, 'changed')
+  const afterChange = await h.preStep([userMessage('one more manual request', 'manual-after-change')])
+  assert.ok(afterChange.messages[1].content.some(block => block.type === 'text' && block.text === 'guide body changed again after manual compaction\n'))
+  h.commitMessage(afterChange.messages[1])
+  assert.equal(h.guard({ name: 'bash' }), undefined)
+})
+
 test('pruning an unrelated tool result keeps reading receipts and does not inject duplicate copies', async () => {
   const h = await harness({ documents: ['guide.md'], maxTotalBytes: 4096 })
   const oldTool = h.commit('tool/result', {}, { surfaceOp: 'append' })
