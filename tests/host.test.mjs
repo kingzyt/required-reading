@@ -1007,6 +1007,20 @@ test('children follow the root switch automatically without a mandatory spawn de
   assert.deepEqual(h.sessionList(child.id), { documents: [], agentDocuments: [], disabledDocuments: [], subagentDocuments: [] })
   assert.equal(h.calls.warn.some(message => message.includes('without a required_reading_child decision')), false)
 
+  // Turning a shared requirement on after the child already exists must apply
+  // to that child's next step without giving it any local list entry.
+  const guideKey = (await h.getState()).body.session.items[0].key
+  assert.equal((await h.act({ action: 'setDocumentSubagentRequired', sessionId: h.agent.id, key: guideKey, required: true })).status, 200)
+  assert.deepEqual(h.sessionList(child.id).agentDocuments, [])
+  childState = await h.getState(child.id)
+  assert.deepEqual(childState.body.session.items.map(item => [item.origin, item.status]), [['inherited', 'pending']])
+  assert.equal(h.guard({ name: 'bash' }, child).info.code, ERROR_CODE)
+  const lateReading = await h.preStep([userMessage('continue child', 'child-after-root-mark')], true, child)
+  assert.equal(lateReading.messages.length, 2)
+  assert.equal(readingGateOf(lateReading.messages[1]).items[0].path, guideKey)
+  h.commitMessage(lateReading.messages[1], {}, child)
+  assert.equal(h.guard({ name: 'bash' }, child), undefined)
+
   const childToggle = await h.act({ action: 'session', enabled: false, sessionId: child.id })
   assert.equal(childToggle.status, 409)
   assert.equal((await h.activate(false)).status, 200)
