@@ -4,7 +4,28 @@
 
 ## 清单由用户决定，并且只属于一个会话
 
-每个会话独立拥有三个清单字段：用户指定的必读文档列表 `documents`、单独保存的 Agent 补充文档列表 `agentDocuments`、以及禁用标记 `disabledDocuments`。这三个字段保存在当前 profile 的 `required-reading/records.json` 里，与同一文件的 `activeSessions` 开关列表并列。记录的 `version` 为 3，`sessions` 以会话 ID 为键，值是那个会话自己的三个字段；没有记录的新会话等价于三个字段都为空。顶层还有 `delegatedSessions` 标记已由父代理显式配置过的子会话，`legacyInheritanceCandidates` 只用于版本 2 到版本 3 的一次性旧继承清理。全局插件配置只保留单次注入字节上限 `maxTotalBytes`，不保存任何会话的文档清单。记录只含路径、禁用标记、开关和委派归属，不保存文档正文或阅读回执。
+每个会话独立拥有三个清单字段：用户指定的必读文档列表 `documents`、单独保存的 Agent 补充文档列表 `agentDocuments`、以及禁用标记 `disabledDocuments`。这三个字段保存在当前 profile 的 `required-reading/records.json` 里，与同一文件的 `activeSessions` 开关列表并列。记录的 `version` 为 3，`sessions` 以会话 ID 为键，值是那个会话自己的三个字段；没有记录的新会话等价于三个字段都为空。顶层还有 `delegatedSessions` 标记已由父代理显式配置过的子会话，`legacyInheritanceCandidates` 只用于版本 2 到版本 3 的一次性旧继承清理。全局插件配置只保留单次注入字节上限 `maxTotalBytes`，不保存任何会话的文档清单。
+
+`records.json` 的当前结构是：
+
+```json
+{
+  "version": 3,
+  "activeSessions": ["已开启必读门的会话 ID"],
+  "legacyListsMigrated": true,
+  "delegatedSessions": ["已由父代理显式委派并登记过策略的子代理会话 ID"],
+  "legacyInheritanceCandidates": ["尚未完成旧继承状态清理的旧记录 ID"],
+  "sessions": {
+    "会话 ID": {
+      "documents": ["用户指定的文档路径"],
+      "agentDocuments": ["Agent 补充的文档路径"],
+      "disabledDocuments": ["被禁用文档的规范化路径"]
+    }
+  }
+}
+```
+
+记录只保存路径、禁用标记、会话开关和委派归属，不保存文档正文或阅读回执。`delegatedSessions` 标记哪些子会话已经得到父代理的明确决定，不保存尚未使用的临时登记。`legacyInheritanceCandidates` 只用于从第 2 版升级时识别旧逻辑自动复制给子会话的开关和清单。单次注入上限仍是全局插件配置中的 `maxTotalBytes`，不属于任何会话的清单。
 
 用户通过面板添加或移除用户文档、切换某份文档的禁用标记，只写当前会话的记录。Agent 调用 `required_reading_add` 时也只向自己所在会话的 `agentDocuments` 追加路径。宿主半边为读写操作提供会话标识，面板的查看、增删、禁用和强制阅读都只作用于该标识对应的会话；因此同一个工作区、同一个项目根目录下的两个顶层会话可以各读各的材料，互不覆盖。
 
