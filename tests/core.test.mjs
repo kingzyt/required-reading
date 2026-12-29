@@ -105,6 +105,44 @@ test('disabled documents remain listed but do not block, get injected, or count 
   assert.deepEqual(rest.injectableMissing, [])
 })
 
+test('inherited subagent documents win local duplicates and ignore a child disabled marker', () => {
+  const common = write('subagent/common.md', 'common body\n')
+  const local = write('subagent/local.md', 'local body\n')
+  const unflagged = write('subagent/unflagged.md', 'unflagged body\n')
+  const options = normalizeOptions({
+    documents: ['subagent/common.md', 'subagent/local.md', 'subagent/unflagged.md'],
+    subagentDocuments: [common, canonicalPathKey(local), 'relative-ignored.md'],
+    disabledDocuments: [common],
+  })
+  assert.deepEqual(options.subagentDocuments.map(value => value.toLowerCase()), [
+    canonicalPathKey(common).toLowerCase(),
+    canonicalPathKey(local).toLowerCase(),
+  ])
+  const scope = { kind: 'project', root: { realRoot: root } }
+  const status = evaluateSession({
+    options: { ...options, inheritedDocuments: [common] },
+    scope,
+    projection: { receipts: [] },
+    active: true,
+  })
+  assert.equal(status.items.length, 3, 'the inherited and local copy of one path appear only once')
+  const shared = status.items.find(item => item.key === canonicalPathKey(common))
+  assert.equal(shared.origin, 'inherited')
+  assert.equal(shared.disabled, false, 'a child local disabled marker cannot suppress a shared requirement')
+  assert.equal(shared.status, 'pending')
+  assert.equal(shared.subagentRequired, true)
+  const localItem = status.items.find(item => item.key === canonicalPathKey(local))
+  assert.equal(localItem.origin, 'user')
+  assert.equal(localItem.subagentRequired, true)
+  assert.equal(localItem.disabled, false)
+  const unflaggedItem = status.items.find(item => item.key === canonicalPathKey(unflagged))
+  assert.equal(unflaggedItem.subagentRequired, false)
+  assert.equal(status.requiredCount, 3)
+  assert.equal(status.disabledCount, 0)
+  assert.equal(status.missingCount, 3)
+  assert.match(formatDenial(status), /common\.md（主会话指定给子代理）/u)
+})
+
 test('project matching uses the most specific root and path containment is segment-safe', () => {
   const nested = join(root, 'nested')
   mkdirSync(nested, { recursive: true })

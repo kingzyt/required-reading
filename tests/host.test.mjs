@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import test from 'node:test'
 import { ERROR_CODE, SOURCE_KIND, createProjectionDefinition, readingGateOf } from '../src/core.js'
 import { apply } from '../src/index.js'
@@ -228,7 +228,7 @@ async function harness(config, cwd = root, options = {}) {
     get savedConfig() { return savedConfig },
     storedRecords,
     sessionList: (sessionId = agent.id) => storedRecords().sessions?.[sessionId]
-      ?? { documents: [], agentDocuments: [], disabledDocuments: [] },
+      ?? { documents: [], agentDocuments: [], disabledDocuments: [], subagentDocuments: [] },
     get seq() { return seq },
     profileDir,
     guard(exec, forAgent = agent) { return guard({ agent: forAgent, arguments: {}, ...exec }) },
@@ -247,7 +247,7 @@ async function harness(config, cwd = root, options = {}) {
     act: body => http('POST', '/api/required-reading.action', body),
     get toolNames() { return [...tools.keys()] },
     getTool: name => tools.get(name),
-    addDocs: paths => tools.get('required_reading_add').execute({ paths }, { agent }),
+    addDocs: (paths, forAgent = agent) => tools.get('required_reading_add').execute({ paths }, { agent: forAgent }),
     setChildPolicy: (args, forAgent = agent) => tools.get('required_reading_child').execute(args, { agent: forAgent }),
     activate: (enabled = true) => http('POST', '/api/required-reading.action', { action: 'session', enabled, sessionId: agent.id }),
     addTopLevel(id = 'session-2') {
@@ -516,7 +516,7 @@ test('Session switches persist across plugin reloads but a new Session defaults 
   assert.equal(freshProfile.guard({ name: 'bash' }), undefined)
 })
 
-test('a parent Session switch never turns a child gate on or off', async () => {
+test('the main Session switch follows every descendant and a child cannot toggle independently', async () => {
   const h = await harness({
     projectRoots: [root],
     documents: ['guide.md'],
@@ -524,17 +524,27 @@ test('a parent Session switch never turns a child gate on or off', async () => {
   }, root, { activate: false })
   assert.equal((await h.getState()).body.session.active, false)
   const child = h.addChild('child-1')
+  const grandchild = h.addChild('grandchild-1', { parent: child })
   assert.equal((await h.getState(child.id)).body.session.active, false)
+  assert.equal((await h.getState(grandchild.id)).body.session.active, false)
+  assert.equal((await h.getState(child.id)).body.session.isSubagent, true)
+  assert.equal((await h.getState(grandchild.id)).body.session.rootSessionId, h.agent.id)
   assert.equal((await h.activate(true)).status, 200)
   assert.equal((await h.getState()).body.session.active, true)
-  assert.equal((await h.getState(child.id)).body.session.active, false)
-  const enabledChild = await h.act({ action: 'session', enabled: true, sessionId: child.id })
-  assert.equal(enabledChild.status, 200)
-  assert.equal(enabledChild.body.affectedSessions.includes(child.id), true)
   assert.equal((await h.getState(child.id)).body.session.active, true)
+  assert.equal((await h.getState(grandchild.id)).body.session.active, true)
+  const enabledChild = await h.act({ action: 'session', enabled: true, sessionId: child.id })
+  assert.equal(enabledChild.status, 409)
+  assert.match(enabledChild.body.error, /跟随主会话统一开关/u)
+  const disabledChild = await h.act({ action: 'session', enabled: false, sessionId: child.id })
+  assert.equal(disabledChild.status, 409)
   assert.equal((await h.activate(false)).status, 200)
   assert.equal((await h.getState()).body.session.active, false)
+  assert.equal((await h.getState(child.id)).body.session.active, false)
+  assert.equal((await h.getState(grandchild.id)).body.session.active, false)
+  assert.equal((await h.activate(true)).status, 200)
   assert.equal((await h.getState(child.id)).body.session.active, true)
+  assert.equal((await h.getState(grandchild.id)).body.session.active, true)
 })
 
 test('force reading sends a no-reply reading message and counts after commit', async () => {
@@ -960,7 +970,7 @@ test('top-level Sessions in one profile and project keep independent document li
   assert.doesNotMatch(deniedA.reason, /other-task\.md/u)
 
   const records = h.storedRecords()
-  assert.equal(records.version, 3)
+  assert.equal(records.version, 4)
   assert.equal(records.legacyListsMigrated, true)
   assert.deepEqual(Object.keys(records.sessions).sort(), ['session-a', 'session-b'])
   assert.ok(records.activeSessions.includes('session-a'))
@@ -972,141 +982,183 @@ test('top-level Sessions in one profile and project keep independent document li
   assert.equal(reloaded.sessionList('session-b').documents[0].toLowerCase(), otherPath.toLowerCase())
 })
 
-test('an enabled parent must register a decision before every spawn, and an undecided child inherits nothing', async () => {
+test('children follow the root switch automatically without a mandatory spawn decision', async () => {
   const h = await harness({ documents: ['guide.md'], maxTotalBytes: 4096 }, root)
   assert.equal((await h.getState()).body.session.active, true)
   assert.equal(h.guard({ name: 'required_reading_child' }).info.code, ERROR_CODE)
-  const first = await h.preStep([userMessage('read parent docs', 'parent-first')])
-  h.commitMessage(first.messages[1])
+  assert.equal(h.guard({ name: 'subagent', arguments: {} }).info.code, ERROR_CODE)
+  const parentReading = await h.preStep([userMessage('read parent docs', 'parent-first')])
+  h.commitMessage(parentReading.messages[1])
   assert.equal(h.guard({ name: 'required_reading_child' }), undefined)
 
-  const denied = await h.preExecute('subagent', { description: 'work', prompt: 'do the work' }, h.agent)
-  assert.equal(denied.kind, 'deny')
-  assert.match(denied.reason, /required_reading_child/u)
-  assert.match(denied.reason, /不继承/u)
-  const deniedFork = await h.preExecute('subagent_fork', { name: 'unplanned', description: 'work', prompt: 'fork' }, h.agent)
-  assert.equal(deniedFork.kind, 'deny')
+  const allowed = await h.preExecute('subagent', { name: 'unplanned', description: 'work', prompt: 'do the work' }, h.agent)
+  assert.equal(allowed.kind, 'allow')
+  const allowedFork = await h.preExecute('subagent_fork', { name: 'also-unplanned', description: 'work', prompt: 'fork' }, h.agent)
+  assert.equal(allowedFork.kind, 'allow')
 
-  // Even a caller bypassing the tool gate cannot inherit: the new child is off and empty.
-  const bypass = h.addChild('child-bypass', { name: 'unplanned' })
-  assert.equal((await h.getState('child-bypass')).body.session.active, false)
-  assert.equal((await h.getState('child-bypass')).body.session.items.length, 0)
-  assert.deepEqual(h.sessionList('child-bypass'), { documents: [], agentDocuments: [], disabledDocuments: [] })
-  assert.equal(h.guard({ name: 'bash' }, bypass), undefined)
-  assert.ok(h.calls.warn.some(message => message.includes('without a required_reading_child decision')))
+  const child = h.addChild('child-auto', { name: 'unplanned' })
+  let childState = await h.getState(child.id)
+  assert.equal(childState.body.session.active, true)
+  assert.equal(childState.body.session.isSubagent, true)
+  assert.equal(childState.body.session.rootSessionId, h.agent.id)
+  assert.deepEqual(childState.body.session.items, [])
+  assert.equal(childState.body.session.ready, true)
+  assert.equal(h.guard({ name: 'bash' }, child), undefined)
+  assert.deepEqual(h.sessionList(child.id), { documents: [], agentDocuments: [], disabledDocuments: [], subagentDocuments: [] })
+  assert.equal(h.calls.warn.some(message => message.includes('without a required_reading_child decision')), false)
 
-  const declined = await h.setChildPolicy({ name: 'no-read', enabled: false })
-  assert.equal(declined.enabled, false)
-  assert.deepEqual(declined.documents, [])
-  assert.equal(h.sessionList().documents.length, 1)
-  assert.equal((await h.preExecute('subagent', { name: 'no-read', description: 'work', prompt: 'do it' }, h.agent)).kind, 'allow')
-  const undecorated = h.addChild('child-no-read', { name: 'no-read' })
-  assert.equal((await h.getState('child-no-read')).body.session.active, false)
-  assert.equal((await h.getState('child-no-read')).body.session.items.length, 0)
-  assert.deepEqual(h.sessionList('child-no-read'), { documents: [], agentDocuments: [], disabledDocuments: [] })
-  assert.equal(h.guard({ name: 'bash' }, undecorated), undefined)
-  assert.ok(h.storedRecords().delegatedSessions.includes('child-no-read'))
-  assert.equal((await h.preExecute('subagent', { name: 'no-read', description: 'again', prompt: 'again' }, h.agent)).kind, 'deny')
-  assert.equal(h.guard({ name: 'bash' }), undefined)
+  const childToggle = await h.act({ action: 'session', enabled: false, sessionId: child.id })
+  assert.equal(childToggle.status, 409)
+  assert.equal((await h.activate(false)).status, 200)
+  assert.equal((await h.getState(child.id)).body.session.active, false)
+  assert.equal(h.guard({ name: 'bash' }, child), undefined)
+  childState = await h.getState(child.id)
+  assert.equal(childState.body.session.active, false)
 })
 
-test('an enabled child receives exactly the independent list assigned by its parent', async () => {
-  const childDoc = join(root, 'child-only.md')
-  writeFileSync(childDoc, 'child-only body\n', 'utf8')
-  const h = await harness({ documents: ['guide.md'], maxTotalBytes: 8192 }, root)
+test('per-document subagent switches share common documents with all descendants while each child keeps private extras', async () => {
+  const sharedDoc = join(root, 'shared-child.md')
+  const extraA = join(root, 'extra-a.md')
+  writeFileSync(sharedDoc, 'shared child body\n', 'utf8')
+  writeFileSync(extraA, 'extra A body\n', 'utf8')
+  const h = await harness({ documents: ['guide.md', 'shared-child.md'], maxTotalBytes: 16384 }, root)
+
+  let rootState = (await h.getState()).body.session
+  assert.equal(rootState.items.every(item => item.subagentRequired === false), true)
+  const sharedKey = rootState.items.find(item => basename(item.displayPath) === 'shared-child.md').key
+  const marked = await h.act({ action: 'setDocumentSubagentRequired', sessionId: h.agent.id, key: sharedKey, required: true })
+  assert.equal(marked.status, 200)
+  assert.equal(marked.body.subagentRequired, true)
+  rootState = (await h.getState()).body.session
+  assert.equal(rootState.items.find(item => item.key === sharedKey).subagentRequired, true)
+  assert.deepEqual(h.sessionList().subagentDocuments, [sharedKey])
+
   const parentReading = await h.preStep([userMessage('read parent docs', 'parent-first')])
-  h.commitMessage(parentReading.messages[1])
+  for (const message of parentReading.messages.slice(1)) h.commitMessage(message)
+  assert.equal((await h.getState()).body.session.ready, true)
 
-  const policy = await h.setChildPolicy({ name: 'reader', enabled: true, paths: ['child-only.md'] })
-  assert.equal(policy.name, 'reader')
-  assert.equal(policy.enabled, true)
-  assert.deepEqual(policy.documents, [childDoc])
-  assert.equal(h.sessionList().documents.length, 1)
-  assert.deepEqual(h.sessionList().documents, ['guide.md'])
-  assert.equal(Object.hasOwn(h.storedRecords().sessions, 'child-reader'), false)
-  const allowed = await h.preExecute('subagent', { name: 'reader', description: 'read task', prompt: 'do the task' }, h.agent)
-  assert.equal(allowed.kind, 'allow')
+  const policyA = await h.setChildPolicy({ name: 'worker-a', paths: ['shared-child.md', 'extra-a.md'] })
+  assert.equal(policyA.name, 'worker-a')
+  assert.deepEqual(policyA.documents.map(value => basename(value)), ['extra-a.md'])
+  assert.equal(policyA.skipped.length, 1)
+  assert.match(policyA.skipped[0], /无需追加/u)
+  assert.equal(Object.hasOwn(h.storedRecords().sessions, 'child-a'), false)
 
-  const child = h.addChild('child-reader', { name: 'reader' })
-  assert.equal((await h.getState('child-reader')).body.session.active, true)
-  assert.deepEqual(h.sessionList('child-reader'), { documents: [], agentDocuments: [childDoc], disabledDocuments: [] })
-  assert.deepEqual(h.sessionList(), { documents: ['guide.md'], agentDocuments: [], disabledDocuments: [] })
-  assert.ok(h.storedRecords().delegatedSessions.includes('child-reader'))
+  const childA = h.addChild('child-a', { name: 'worker-a' })
+  const childB = h.addChild('child-b', { name: 'worker-b' })
+  assert.deepEqual(h.sessionList('child-a'), { documents: [], agentDocuments: [extraA], disabledDocuments: [], subagentDocuments: [] })
+  assert.deepEqual(h.sessionList('child-b'), { documents: [], agentDocuments: [], disabledDocuments: [], subagentDocuments: [] })
+  assert.deepEqual(h.sessionList().documents, ['guide.md', 'shared-child.md'])
 
-  let childState = await h.getState('child-reader')
-  assert.deepEqual(childState.body.session.items.map(item => [item.relativePath, item.status]), [['child-only.md', 'pending']])
+  let aState = (await h.getState('child-a')).body.session
+  assert.equal(aState.active, true)
+  assert.equal(aState.isSubagent, true)
+  const expectedA = [
+    { name: 'extra-a.md', origin: 'agent', status: 'pending', disabled: false, subagentRequired: false },
+    { name: 'shared-child.md', origin: 'inherited', status: 'pending', disabled: false, subagentRequired: true },
+  ]
+  assert.deepEqual(aState.items.map(item => ({
+    name: basename(item.displayPath), origin: item.origin, status: item.status, disabled: item.disabled, subagentRequired: item.subagentRequired,
+  })).sort((left, right) => left.name.localeCompare(right.name)), expectedA)
+  let bState = (await h.getState('child-b')).body.session
+  assert.equal(bState.active, true)
+  assert.deepEqual(bState.items.map(item => [basename(item.displayPath), item.origin, item.status]), [['shared-child.md', 'inherited', 'pending']])
+  assert.equal(h.guard({ name: 'bash' }, childA).info.code, ERROR_CODE)
+  assert.equal(h.guard({ name: 'bash' }, childB).info.code, ERROR_CODE)
+  const duplicateAgentAdd = await h.addDocs(['shared-child.md'], childA)
+  assert.deepEqual(duplicateAgentAdd.added, [])
+  assert.match(duplicateAgentAdd.skipped[0], /指定给子代理必读/u)
+  const duplicateUserAdd = await h.act({ action: 'addUser', path: 'shared-child.md', sessionId: 'child-a' })
+  assert.equal(duplicateUserAdd.status, 200)
+  assert.deepEqual(duplicateUserAdd.body.added, [])
+  assert.match(duplicateUserAdd.body.skipped[0], /指定给子代理必读/u)
+  assert.deepEqual(h.sessionList('child-a').agentDocuments, [extraA])
+  assert.deepEqual(h.sessionList('child-a').documents, [])
+
+  const childReading = await h.preStep([userMessage('start child A', 'child-a-user')], true, childA)
+  const injected = childReading.messages.filter(message => readingGateOf(message) !== undefined)
+  assert.deepEqual(injected.map(message => basename(readingGateOf(message).items[0].path)).sort(), ['extra-a.md', 'shared-child.md'])
+  for (const message of injected) h.commitMessage(message, {}, childA)
+  aState = (await h.getState('child-a')).body.session
+  assert.equal(aState.ready, true)
+  assert.equal(h.guard({ name: 'bash' }, childA), undefined)
+  bState = (await h.getState('child-b')).body.session
+  assert.equal(bState.ready, false)
+  assert.equal(bState.items[0].status, 'pending', 'one child reading a shared document does not mark a sibling read')
+
+  const unmarked = await h.act({ action: 'setDocumentSubagentRequired', sessionId: h.agent.id, key: sharedKey, required: false })
+  assert.equal(unmarked.status, 200)
+  bState = (await h.getState('child-b')).body.session
+  assert.deepEqual(bState.items, [])
+  aState = (await h.getState('child-a')).body.session
+  assert.deepEqual(aState.items.map(item => basename(item.displayPath)), ['extra-a.md'])
+
+  assert.equal((await h.act({ action: 'setDocumentSubagentRequired', sessionId: h.agent.id, key: sharedKey, required: true })).status, 200)
+  aState = (await h.getState('child-a')).body.session
+  assert.equal(aState.items.find(item => item.key === sharedKey).status, 'read', 'an already valid child receipt becomes effective again')
+
+  const extraKey = aState.items.find(item => item.key !== sharedKey).key
+  const childMarked = await h.act({ action: 'setDocumentSubagentRequired', sessionId: 'child-a', key: extraKey, required: true })
+  assert.equal(childMarked.status, 200)
+  const grandchild = h.addChild('grandchild-a', { parent: childA })
+  assert.deepEqual(h.sessionList('grandchild-a'), { documents: [], agentDocuments: [], disabledDocuments: [], subagentDocuments: [] })
+  const grandState = (await h.getState('grandchild-a')).body.session
+  assert.equal(grandState.active, true)
+  assert.equal(grandState.rootSessionId, h.agent.id)
+  assert.equal(grandState.isSubagent, true)
+  assert.deepEqual(grandState.items.map(item => [basename(item.displayPath), item.origin, item.status]).sort(), [
+    ['extra-a.md', 'inherited', 'pending'],
+    ['shared-child.md', 'inherited', 'pending'],
+  ])
+  assert.equal(h.guard({ name: 'bash' }, grandchild).info.code, ERROR_CODE)
+  assert.equal((await h.getState('child-b')).body.session.items.some(item => item.displayPath === extraA), false)
+  assert.equal((await h.getState()).body.session.items.some(item => item.displayPath === extraA), false)
+})
+
+test('main Session disabling is independent from the subagent requirement and inherited items are read-only in a child', async () => {
+  const h = await harness({ documents: ['guide.md'], maxTotalBytes: 4096 }, root)
+  let rootState = (await h.getState()).body.session
+  const key = rootState.items[0].key
+  assert.equal((await h.act({ action: 'setDocumentSubagentRequired', sessionId: h.agent.id, key, required: true })).status, 200)
+  assert.equal((await h.act({ action: 'setDocumentDisabled', sessionId: h.agent.id, key, disabled: true })).status, 200)
+  rootState = (await h.getState()).body.session
+  assert.equal(rootState.items[0].status, 'disabled')
+  assert.equal(rootState.items[0].disabled, true)
+  assert.equal(rootState.items[0].subagentRequired, true)
+  assert.equal(rootState.requiredCount, 0)
+  assert.equal(rootState.ready, true)
+  const parentDecision = await h.preStep([userMessage('parent stays idle', 'parent-disabled')])
+  assert.equal(parentDecision.messages.length, 1, 'main disabling skips the document for the main Session')
+
+  const child = h.addChild('child-readonly')
+  let childState = (await h.getState(child.id)).body.session
+  assert.equal(childState.active, true)
+  assert.deepEqual(childState.items.map(item => [item.origin, item.status, item.disabled, item.subagentRequired]), [['inherited', 'pending', false, true]])
   assert.equal(h.guard({ name: 'bash' }, child).info.code, ERROR_CODE)
+  const deniedDisable = await h.act({ action: 'setDocumentDisabled', sessionId: child.id, key, disabled: true })
+  assert.equal(deniedDisable.status, 409)
+  assert.match(deniedDisable.body.error, /公共必读文档/u)
+  const deniedToggle = await h.act({ action: 'setDocumentSubagentRequired', sessionId: child.id, key, required: false })
+  assert.equal(deniedToggle.status, 409)
+  assert.match(deniedToggle.body.error, /上级会话/u)
+  childState = (await h.getState(child.id)).body.session
+  assert.equal(childState.items[0].status, 'pending')
 
-  const childDecision = await h.preStep([userMessage('start child work', 'child-user-1')], true, child)
+  const childDecision = await h.preStep([userMessage('child works', 'child-work')], true, child)
   assert.equal(childDecision.messages.length, 2)
   const reading = childDecision.messages[1]
-  const gate = readingGateOf(reading)
-  assert.equal(gate.items.length, 1)
-  assert.equal(gate.items[0].path.toLowerCase(), childDoc.toLowerCase())
-  const body = reading.content.flatMap(block => block.type === 'text' ? [block.text] : [])
-  assert.ok(body.includes('child-only body\n'))
-  assert.equal(body.includes('guide body one\n'), false)
+  assert.equal(readingGateOf(reading).items[0].path, key)
   h.commitMessage(reading, {}, child)
-
-  childState = await h.getState('child-reader')
-  assert.deepEqual(childState.body.session.items.map(item => [item.relativePath, item.status]), [['child-only.md', 'read']])
+  childState = (await h.getState(child.id)).body.session
+  assert.equal(childState.items[0].status, 'read')
+  assert.equal(childState.items[0].disabled, false)
   assert.equal(h.guard({ name: 'bash' }, child), undefined)
-  const parentState = await h.getState()
-  assert.deepEqual(parentState.body.session.items.map(item => [item.relativePath, item.status]), [['guide.md', 'read']])
-  assert.equal(h.guard({ name: 'bash' }), undefined)
+  rootState = (await h.getState()).body.session
+  assert.equal(rootState.items[0].status, 'disabled')
+  assert.equal(rootState.items[0].subagentRequired, true)
 })
 
-test('every child needs its own named decision, and parent switching stays independent', async () => {
-  const taskA = join(root, 'task-a.md')
-  const taskB = join(root, 'task-b.md')
-  writeFileSync(taskA, 'task A body\n', 'utf8')
-  writeFileSync(taskB, 'task B body\n', 'utf8')
-  const h = await harness({ documents: ['guide.md'], maxTotalBytes: 8192 }, root)
-  const parentReading = await h.preStep([userMessage('read parent docs', 'parent-first')])
-  h.commitMessage(parentReading.messages[1])
-
-  await h.setChildPolicy({ name: 'worker-a', enabled: true, paths: ['task-a.md'] })
-  await h.setChildPolicy({ name: 'worker-b', enabled: false })
-  assert.equal((await h.preExecute('subagent', { name: 'worker-b', description: 'B', prompt: 'B' }, h.agent)).kind, 'allow')
-  const childB = h.addChild('child-b', { name: 'worker-b' })
-  assert.equal((await h.getState('child-b')).body.session.active, false)
-  assert.deepEqual(h.sessionList('child-b'), { documents: [], agentDocuments: [], disabledDocuments: [] })
-  assert.equal((await h.preExecute('subagent', { name: 'worker-a', description: 'A', prompt: 'A' }, h.agent)).kind, 'allow')
-  const childA = h.addChild('child-a', { name: 'worker-a' })
-  assert.equal((await h.getState('child-a')).body.session.active, true)
-  assert.deepEqual(h.sessionList('child-a').agentDocuments, [taskA])
-  assert.ok(h.storedRecords().delegatedSessions.includes('child-a'))
-  assert.ok(h.storedRecords().delegatedSessions.includes('child-b'))
-
-  await h.setChildPolicy({ name: 'stale-plan', enabled: true, paths: ['task-b.md'] })
-  assert.equal((await h.activate(false)).status, 200)
-  assert.equal((await h.getState()).body.session.active, false)
-  assert.equal((await h.getState('child-a')).body.session.active, true)
-  assert.deepEqual(h.sessionList('child-a').agentDocuments, [taskA])
-  assert.equal((await h.getState('child-b')).body.session.active, false)
-
-  assert.equal((await h.preExecute('subagent', { name: 'free-child', description: 'C', prompt: 'C' }, h.agent)).kind, 'allow')
-  const childC = h.addChild('child-c', { name: 'free-child' })
-  assert.equal((await h.getState('child-c')).body.session.active, false)
-  assert.deepEqual(h.sessionList('child-c'), { documents: [], agentDocuments: [], disabledDocuments: [] })
-  // Closing the parent cancelled the unspawned reservation, so this name is not enabled for a later child.
-  const childD = h.addChild('child-d', { name: 'stale-plan' })
-  assert.equal((await h.getState('child-d')).body.session.active, false)
-  assert.deepEqual(h.sessionList('child-d'), { documents: [], agentDocuments: [], disabledDocuments: [] })
-  assert.equal((await h.getState('child-a')).body.session.active, true)
-
-  assert.equal((await h.activate(true)).status, 200)
-  assert.equal((await h.getState('child-a')).body.session.active, true)
-  assert.equal((await h.getState('child-b')).body.session.active, false)
-  assert.equal((await h.getState('child-c')).body.session.active, false)
-  assert.equal((await h.getState('child-d')).body.session.active, false)
-  assert.equal(h.guard({ name: 'bash' }, childA).info.code, ERROR_CODE)
-  assert.equal(h.guard({ name: 'bash' }, childB), undefined)
-  assert.equal(h.guard({ name: 'bash' }, childC), undefined)
-  assert.equal(h.guard({ name: 'bash' }, childD), undefined)
-})
-
-test('child policy validates names, paths, readability, sensitivity and the total size limit', async () => {
+test('optional child-specific additions validate names, paths, readability, sensitivity and the total size limit', async () => {
   const validDoc = join(root, 'child-valid.md')
   writeFileSync(validDoc, 'valid child document\n', 'utf8')
   writeFileSync(join(root, '.env.child'), 'SECRET=not allowed\n', 'utf8')
@@ -1114,44 +1166,42 @@ test('child policy validates names, paths, readability, sensitivity and the tota
   writeFileSync(join(root, 'child-size-b.md'), 'b'.repeat(3000), 'utf8')
   const h = await harness({ documents: ['guide.md'], maxTotalBytes: 4096 }, root, { activate: false })
 
-  await assert.rejects(() => h.setChildPolicy({ name: 'reader', enabled: false }), /没有打开/u)
+  await assert.rejects(() => h.setChildPolicy({ name: 'reader', paths: ['child-valid.md'] }), /未启用/u)
   assert.equal((await h.activate(true)).status, 200)
   for (const name of ['Reader', 'lead', 'a'.repeat(33), '9starts-with-digit']) {
-    await assert.rejects(() => h.setChildPolicy({ name, enabled: false }), /name 必须是/u)
+    await assert.rejects(() => h.setChildPolicy({ name, paths: ['child-valid.md'] }), /name 必须是/u)
   }
-  await assert.rejects(() => h.setChildPolicy({ name: 'valid', enabled: 'yes' }), /enabled 必须是布尔值/u)
-  await assert.rejects(() => h.setChildPolicy({ name: 'valid', enabled: true }), /paths 必须是/u)
-  await assert.rejects(() => h.setChildPolicy({ name: 'valid', enabled: true, paths: [] }), /paths 必须是/u)
-  await assert.rejects(() => h.setChildPolicy({ name: 'valid', enabled: true, paths: Array.from({ length: 21 }, () => 'child-valid.md') }), /1 到 20/u)
-  await assert.rejects(() => h.setChildPolicy({ name: 'valid', enabled: false, paths: ['child-valid.md'] }), /不要传 paths/u)
-  await assert.rejects(() => h.setChildPolicy({ name: 'valid', enabled: true, paths: ['missing-child-doc.md'] }), /不能把 missing-child-doc\.md 分配给子代理：文件不存在/u)
-  await assert.rejects(() => h.setChildPolicy({ name: 'valid', enabled: true, paths: [join(outside, 'not-in-project.md')] }), /不在当前项目根目录内/u)
-  await assert.rejects(() => h.setChildPolicy({ name: 'valid', enabled: true, paths: ['.env.child'] }), /密钥或环境凭据/u)
-  await assert.rejects(() => h.setChildPolicy({ name: 'valid', enabled: true, paths: ['child-size-a.md', 'child-size-b.md'] }), /合计 6000 字节，超过单次注入上限 4096 字节/u)
-  assert.deepEqual(h.sessionList(), { documents: ['guide.md'], agentDocuments: [], disabledDocuments: [] })
+  await assert.rejects(() => h.setChildPolicy({ name: 'valid' }), /paths 必须是/u)
+  await assert.rejects(() => h.setChildPolicy({ name: 'valid', paths: [] }), /paths 必须是/u)
+  await assert.rejects(() => h.setChildPolicy({ name: 'valid', paths: Array.from({ length: 21 }, () => 'child-valid.md') }), /1 到 20/u)
+  await assert.rejects(() => h.setChildPolicy({ name: 'valid', paths: ['missing-child-doc.md'] }), /不能把 missing-child-doc\.md 分配给子代理：文件不存在/u)
+  await assert.rejects(() => h.setChildPolicy({ name: 'valid', paths: [join(outside, 'not-in-project.md')] }), /不在当前项目根目录内/u)
+  await assert.rejects(() => h.setChildPolicy({ name: 'valid', paths: ['.env.child'] }), /密钥或环境凭据/u)
+  await assert.rejects(() => h.setChildPolicy({ name: 'valid', paths: ['child-size-a.md', 'child-size-b.md'] }), /合计 6000 字节，超过单次注入上限 4096 字节/u)
+  assert.deepEqual(h.sessionList(), { documents: ['guide.md'], agentDocuments: [], disabledDocuments: [], subagentDocuments: [] })
 
-  const accepted = await h.setChildPolicy({ name: 'valid', enabled: true, paths: ['child-valid.md', validDoc] })
+  const accepted = await h.setChildPolicy({ name: 'valid', paths: ['child-valid.md', validDoc] })
   assert.deepEqual(accepted.documents, [validDoc])
+  assert.equal(accepted.skipped.length, 1)
+  assert.match(accepted.skipped[0], /本次请求内重复/u)
   assert.deepEqual(h.sessionList().documents, ['guide.md'])
   assert.equal((await h.preExecute('subagent', { name: 'valid', description: 'valid', prompt: 'valid' }, h.agent)).kind, 'allow')
 })
 
-test('version 2 inherited child state is cleared once while top-level records survive', async () => {
-  const parentId = 'parent-old'
-  const childId = 'child-old'
+test('version 3 records migrate once to version 4 while preserving the child private list', async () => {
   const topId = 'top-old'
-  const inherited = {
-    documents: ['guide.md'],
-    agentDocuments: [join(root, 'extra.md')],
-    disabledDocuments: [],
-  }
+  const childId = 'child-old'
+  const extraPath = join(root, 'migration-extra.md')
+  writeFileSync(extraPath, 'migration extra body\n', 'utf8')
   const profileRecords = {
-    version: 2,
+    version: 3,
     activeSessions: [topId, childId],
     legacyListsMigrated: true,
+    delegatedSessions: [childId],
+    legacyInheritanceCandidates: [],
     sessions: {
       [topId]: { documents: ['guide.md'], agentDocuments: [], disabledDocuments: [] },
-      [childId]: inherited,
+      [childId]: { documents: [], agentDocuments: [extraPath], disabledDocuments: [] },
     },
   }
   const top = await harness({ maxTotalBytes: 4096 }, root, {
@@ -1160,45 +1210,32 @@ test('version 2 inherited child state is cleared once while top-level records su
     records: profileRecords,
   })
   let records = top.storedRecords()
-  assert.equal(records.version, 3)
-  assert.deepEqual(records.sessions[topId].documents, ['guide.md'])
+  assert.equal(records.version, 4)
+  assert.equal(Object.hasOwn(records, 'delegatedSessions'), false)
+  assert.equal(Object.hasOwn(records, 'legacyInheritanceCandidates'), false)
+  assert.deepEqual(records.sessions[topId], { documents: ['guide.md'], agentDocuments: [], disabledDocuments: [], subagentDocuments: [] })
   assert.ok(records.activeSessions.includes(topId))
-  assert.equal(records.legacyInheritanceCandidates.includes(topId), false)
-  assert.ok(records.legacyInheritanceCandidates.includes(childId))
   assert.equal((await top.getState()).body.session.active, true)
 
   const child = await harness({ maxTotalBytes: 4096 }, root, {
     activate: false,
     sessionId: childId,
-    parentSession: parentId,
+    parentSession: topId,
     profileDir: top.profileDir,
   })
   records = child.storedRecords()
-  assert.equal(records.version, 3)
-  assert.equal(records.activeSessions.includes(childId), false)
-  assert.equal(records.legacyInheritanceCandidates.includes(childId), false)
-  assert.equal(records.delegatedSessions.includes(childId), false)
-  assert.deepEqual(records.sessions[childId], { documents: [], agentDocuments: [], disabledDocuments: [] })
+  assert.equal(records.version, 4)
+  assert.equal(records.activeSessions.includes(childId), false, 'a child ID from the old independent switch list is removed')
+  assert.equal(records.activeSessions.includes(topId), true)
+  assert.equal(records.parentSessions[childId], topId)
+  assert.deepEqual(records.sessions[childId], { documents: [], agentDocuments: [extraPath], disabledDocuments: [], subagentDocuments: [] })
   let childState = await child.getState()
-  assert.equal(childState.body.session.active, false)
-  assert.equal(childState.body.session.items.length, 0)
-  assert.equal(child.guard({ name: 'bash' }), undefined)
-
-  // The one-time cleanup must not erase a later explicit user activation or list.
-  const added = await child.act({ action: 'addUser', path: 'guide.md', sessionId: childId })
-  assert.equal(added.status, 200)
-  assert.equal((await child.activate(true)).status, 200)
+  assert.equal(childState.body.session.active, true, 'the old child now follows its active top-level Session')
+  assert.equal(childState.body.session.rootSessionId, topId)
+  assert.equal(childState.body.session.isSubagent, true)
+  assert.deepEqual(childState.body.session.items.map(item => [basename(item.displayPath), item.origin, item.status]), [['migration-extra.md', 'agent', 'pending']])
   assert.equal(child.guard({ name: 'bash' }).info.code, ERROR_CODE)
-  const reloaded = await harness({ ...child.savedConfig }, root, {
-    activate: false,
-    sessionId: childId,
-    parentSession: parentId,
-    profileDir: top.profileDir,
-  })
-  childState = await reloaded.getState()
-  assert.equal(childState.body.session.active, true)
-  assert.deepEqual(reloaded.sessionList(childId).documents, [join(root, 'guide.md')])
-  assert.equal(reloaded.guard({ name: 'bash' }).info.code, ERROR_CODE)
+  assert.equal(child.sessionList(topId).documents[0], 'guide.md')
 })
 
 test('legacy global lists migrate once to old Sessions and never seed later ones', async () => {
@@ -1215,7 +1252,7 @@ test('legacy global lists migrate once to old Sessions and never seed later ones
     records: { version: 1, activeSessions: ['live-a', 'stored-active'] },
   })
   const records = h.storedRecords()
-  assert.equal(records.version, 3)
+  assert.equal(records.version, 4)
   assert.equal(records.legacyListsMigrated, true)
   assert.ok(records.activeSessions.includes('live-a'))
   const migrated = h.sessionList('live-a')
@@ -1223,12 +1260,13 @@ test('legacy global lists migrate once to old Sessions and never seed later ones
   assert.deepEqual(migrated.agentDocuments, [extraPath])
   assert.equal(migrated.disabledDocuments.length, 1)
   assert.equal(migrated.disabledDocuments[0].toLowerCase(), extraPath.toLowerCase())
+  assert.deepEqual(migrated.subagentDocuments, [])
   // This previously enabled Session was not loaded during apply, but its old
   // effective list is preserved until that Session is opened again.
   assert.deepEqual(h.sessionList('stored-active'), migrated)
 
   const later = h.addTopLevel('later-b')
-  assert.deepEqual(h.sessionList('later-b'), { documents: [], agentDocuments: [], disabledDocuments: [] })
+  assert.deepEqual(h.sessionList('later-b'), { documents: [], agentDocuments: [], disabledDocuments: [], subagentDocuments: [] })
   const laterState = await h.getState('later-b')
   assert.equal(laterState.body.session.items.length, 0)
   assert.equal(h.guard({ name: 'bash' }, later), undefined)
@@ -1242,7 +1280,7 @@ test('legacy global lists migrate once to old Sessions and never seed later ones
   assert.equal(reloaded.storedRecords().legacyListsMigrated, true)
   assert.deepEqual(reloaded.sessionList('live-a'), migrated)
   assert.deepEqual(reloaded.sessionList('stored-active'), migrated)
-  assert.deepEqual(reloaded.sessionList('later-b'), { documents: [], agentDocuments: [], disabledDocuments: [] })
+  assert.deepEqual(reloaded.sessionList('later-b'), { documents: [], agentDocuments: [], disabledDocuments: [], subagentDocuments: [] })
 })
 
 test('snapshot applies the 2.4 calibration to DSH tokenMeter node prices and pending-message estimates', async () => {

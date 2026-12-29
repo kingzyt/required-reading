@@ -36,6 +36,7 @@ import {
   normalizeDisabledDocuments,
   normalizeOptions,
   normalizeSessionList,
+  normalizeSubagentDocuments,
   publicEvaluation,
   readingGateOf,
   reconcileAgentDocuments,
@@ -52,9 +53,9 @@ const SEARCH_ROUTE = '/api/required-reading.search'
 const PICK_ROUTE = '/api/required-reading.pickFiles'
 const ADD_TOOL_NAME = 'required_reading_add'
 const CHILD_POLICY_TOOL_NAME = 'required_reading_child'
-const SUBAGENT_TOOL_NAMES = new Set(['subagent', 'subagent_fork'])
 const CHILD_NAME_PATTERN = /^[a-z][a-z0-9-]{0,31}$/u
 const ALLOWED_WHILE_PENDING = new Set(['ask_user_question', ADD_TOOL_NAME])
+const RECORD_VERSION = 4
 /**
  * Provider measurements on this installation were about 2.4 times DSH's fixed
  * per-four-characters text heuristic. Both the node price of an injected
@@ -127,8 +128,8 @@ function readRecordStore(ctx) {
     activeSessions: new Set(),
     sessionLists: new Map(),
     legacyListsMigrated: false,
-    delegatedSessions: new Set(),
-    legacyInheritanceCandidates: new Set(),
+    parentSessions: new Map(),
+    migrated: false,
   }
   const file = recordsFileFor(ctx)
   if (file === undefined) return store
@@ -152,26 +153,20 @@ function readRecordStore(ctx) {
     }
   }
   store.legacyListsMigrated = parsed?.legacyListsMigrated === true
-  if (Array.isArray(parsed?.delegatedSessions)) {
-    for (const value of parsed.delegatedSessions) {
-      if (typeof value === 'string' && value.length > 0) store.delegatedSessions.add(value)
+  if (parsed?.parentSessions !== null && typeof parsed?.parentSessions === 'object' && !Array.isArray(parsed.parentSessions)) {
+    for (const [childId, parentId] of Object.entries(parsed.parentSessions)) {
+      if (typeof childId === 'string' && childId.length > 0
+        && typeof parentId === 'string' && parentId.length > 0 && parentId !== childId) {
+        store.parentSessions.set(childId, parentId)
+      }
     }
   }
-  if (Array.isArray(parsed?.legacyInheritanceCandidates)) {
-    for (const value of parsed.legacyInheritanceCandidates) {
-      if (typeof value === 'string' && value.length > 0) store.legacyInheritanceCandidates.add(value)
-    }
-  } else if (parsed?.version !== 3) {
-    // Version 2 copied the parent's gate and list into every new child. Keep
-    // those IDs as candidates until the child is live, then clear it once so
-    // the new explicit-delegation rule starts without stale inherited state.
-    for (const sessionId of store.sessionLists.keys()) store.legacyInheritanceCandidates.add(sessionId)
-  }
+  store.migrated = parsed?.version !== RECORD_VERSION
   return store
 }
 
 function emptySessionList() {
-  return { documents: [], agentDocuments: [], disabledDocuments: [] }
+  return { documents: [], agentDocuments: [], disabledDocuments: [], subagentDocuments: [] }
 }
 
 function writeRecordStore(ctx, store) {
@@ -180,11 +175,10 @@ function writeRecordStore(ctx, store) {
   try {
     mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
     writeFileSync(file, `${JSON.stringify({
-      version: 3,
+      version: RECORD_VERSION,
       activeSessions: [...store.activeSessions].sort(),
       legacyListsMigrated: store.legacyListsMigrated === true,
-      delegatedSessions: [...store.delegatedSessions].sort(),
-      legacyInheritanceCandidates: [...store.legacyInheritanceCandidates].sort(),
+      parentSessions: Object.fromEntries([...store.parentSessions.entries()].sort(([a], [b]) => a.localeCompare(b))),
       sessions: Object.fromEntries([...store.sessionLists.entries()].sort(([a], [b]) => a.localeCompare(b))),
     }, null, 2)}\n`, { mode: 0o600 })
     return true
@@ -209,7 +203,6 @@ export async function apply(ctx, rawConfig = {}) {
   const sessionLists = store.sessionLists
   const sessionSwitchesPersist = recordsFileFor(ctx) !== undefined
   const pendingChildPolicies = new Map()
-  const freshChildren = new Set()
 
   function persistRecordStore() {
     return writeRecordStore(ctx, store)
@@ -221,6 +214,86 @@ export async function apply(ctx, rawConfig = {}) {
     } catch {
       return []
     }
+  }
+
+  function rememberParent(agent) {
+    const childId = String(agent.id)
+    const rawParent = agent.session?.header?.parentSession
+    const parentId = typeof rawParent === 'string' && rawParent.length > 0 && rawParent !== childId
+      ? String(rawParent)
+      : undefined
+    if (parentId === undefined) return store.parentSessions.delete(childId)
+    if (store.parentSessions.get(childId) === parentId) return false
+    store.parentSessions.set(childId, parentId)
+    return true
+  }
+
+  function parentIdFor(sessionId) {
+    const id = String(sessionId)
+    const stored = store.parentSessions.get(id)
+    if (stored !== undefined) return stored
+    let fromHeader
+    try {
+      fromHeader = ctx.agents.get?.(id)?.session?.header?.parentSession
+    } catch {
+      fromHeader = undefined
+    }
+    return typeof fromHeader === 'string' && fromHeader.length > 0 && fromHeader !== id
+      ? String(fromHeader)
+      : undefined
+  }
+
+  function rootSessionId(sessionId) {
+    let current = String(sessionId)
+    const seen = new Set()
+    while (!seen.has(current)) {
+      seen.add(current)
+      const parentId = parentIdFor(current)
+      if (parentId === undefined) break
+      current = parentId
+    }
+    return current
+  }
+
+  function isSessionActive(sessionId) {
+    return activeSessions.has(rootSessionId(sessionId))
+  }
+
+  function ancestorSessionIds(sessionId) {
+    const ancestors = []
+    const seen = new Set([String(sessionId)])
+    let current = String(sessionId)
+    while (true) {
+      const parentId = parentIdFor(current)
+      if (parentId === undefined || seen.has(parentId)) break
+      seen.add(parentId)
+      ancestors.push(parentId)
+      current = parentId
+    }
+    return ancestors
+  }
+
+  function inheritedDocumentsFor(sessionId) {
+    const inherited = []
+    for (const ancestorId of ancestorSessionIds(sessionId)) {
+      inherited.push(...sessionListFor(ancestorId).subagentDocuments)
+    }
+    return normalizeSubagentDocuments(inherited)
+  }
+
+  function inheritedDocumentsForChildOf(parentId) {
+    return normalizeSubagentDocuments([
+      ...inheritedDocumentsFor(parentId),
+      ...sessionListFor(parentId).subagentDocuments,
+    ])
+  }
+
+  let startupChanged = store.migrated
+  for (const candidate of liveAgents()) {
+    if (rememberParent(candidate)) startupChanged = true
+  }
+  for (const childId of store.parentSessions.keys()) {
+    if (activeSessions.delete(childId)) startupChanged = true
   }
 
   /**
@@ -238,25 +311,29 @@ export async function apply(ctx, rawConfig = {}) {
     }
     for (const candidateId of recipientIds) {
       if (sessionLists.has(candidateId)) continue
-      if (hasLegacy) sessionLists.set(candidateId, {
-        documents: [...legacyLists.documents],
-        agentDocuments: [...legacyLists.agentDocuments],
-        disabledDocuments: [...legacyLists.disabledDocuments],
-      })
+      if (hasLegacy) sessionLists.set(candidateId, normalizeSessionList(legacyLists))
     }
     store.legacyListsMigrated = true
-    persistRecordStore()
+    startupChanged = true
   }
+  if (startupChanged) persistRecordStore()
 
   function sessionListFor(sessionId) {
     const stored = sessionLists.get(String(sessionId))
     return stored === undefined
-      ? { documents: [], agentDocuments: [], disabledDocuments: [] }
+      ? emptySessionList()
       : normalizeSessionList(stored)
   }
 
   function optionsForSession(sessionId) {
     return { ...options, ...sessionListFor(sessionId) }
+  }
+
+  function effectiveOptionsFor(sessionId) {
+    return {
+      ...optionsForSession(sessionId),
+      inheritedDocuments: inheritedDocumentsFor(sessionId),
+    }
   }
 
   function saveSessionList(sessionId, list) {
@@ -268,46 +345,34 @@ export async function apply(ctx, rawConfig = {}) {
     pendingChildPolicies.delete(String(parentId))
   }
 
-  // Version 3 removes the old automatic parent-to-child copy. A live legacy
-  // child is cleared once here; a non-live candidate is cleared when resumed.
-  {
-    let changed = false
-    for (const candidate of liveAgents()) {
-      const candidateId = String(candidate.id)
-      if (!store.legacyInheritanceCandidates.has(candidateId)) continue
-      store.legacyInheritanceCandidates.delete(candidateId)
-      changed = true
-      if (candidate.session?.header?.parentSession === undefined) continue
-      if (activeSessions.delete(candidateId)) changed = true
-      sessionLists.set(candidateId, emptySessionList())
-    }
-    if (changed) persistRecordStore()
-  }
-
   ctx.on('agent/created', ({ agent }) => {
     const childId = String(agent.id)
     const parentId = agent.session?.header?.parentSession
-    let changed = false
-    if (parentId === undefined) {
-      if (store.legacyInheritanceCandidates.delete(childId)) changed = true
-    } else if (store.legacyInheritanceCandidates.delete(childId)) {
+    let changed = rememberParent(agent)
+    if (typeof parentId === 'string' && parentId.length > 0) {
+      // Children have no independent switch: their effective state comes from
+      // the root. Every child still gets its own empty extra-document list.
       if (activeSessions.delete(childId)) changed = true
-      sessionLists.set(childId, emptySessionList())
-      changed = true
-    } else if (!sessionLists.has(childId)) {
-      // New children start empty and off, independent of the parent's state.
-      // The matching subagent/start event may apply the parent's reservation.
-      sessionLists.set(childId, emptySessionList())
-      freshChildren.add(childId)
-      changed = true
+      if (!sessionLists.has(childId)) {
+        sessionLists.set(childId, emptySessionList())
+        changed = true
+      }
     }
     if (changed) persistRecordStore()
   })
 
   ctx.on('subagent/start', (info = {}) => {
     const childId = String(info.id ?? '')
-    if (!freshChildren.delete(childId)) return
-    const parentId = String(info.parentSessionId ?? '')
+    if (childId.length === 0) return
+    const parentId = String(info.parentSessionId ?? parentIdFor(childId) ?? '')
+    let changed = false
+    if (parentId.length > 0 && parentId !== childId) {
+      if (store.parentSessions.get(childId) !== parentId) {
+        store.parentSessions.set(childId, parentId)
+        changed = true
+      }
+      if (activeSessions.delete(childId)) changed = true
+    }
     let name
     try {
       const child = ctx.agents.get(childId)
@@ -319,28 +384,19 @@ export async function apply(ctx, rawConfig = {}) {
     const policies = pendingChildPolicies.get(parentId)
     const policy = name === undefined ? undefined : policies?.get(name)
     if (policy === undefined) {
-      if (activeSessions.has(parentId)) {
-        ctx.logger?.warn?.(
-          `required-reading: child ${childId} started without a required_reading_child decision from ${parentId}; `
-          + 'keeping its own gate off and its list empty.',
-        )
-      }
+      if (changed) persistRecordStore()
       return
     }
     policies.delete(name)
     if (policies.size === 0) pendingChildPolicies.delete(parentId)
-    if (policy.enabled) {
-      sessionLists.set(childId, normalizeSessionList(policy.list))
-      activeSessions.add(childId)
-    } else {
-      sessionLists.set(childId, emptySessionList())
-      activeSessions.delete(childId)
-    }
-    store.delegatedSessions.add(childId)
+    const current = sessionListFor(childId)
+    sessionLists.set(childId, normalizeSessionList({
+      ...current,
+      agentDocuments: normalizeAgentDocuments([...current.agentDocuments, ...policy.documents]),
+    }))
     persistRecordStore()
     ctx.logger?.info?.(
-      `required-reading: parent ${parentId} ${policy.enabled ? 'enabled required reading with its own list for' : 'disabled required reading for'} `
-      + `child ${name} (${childId})`,
+      `required-reading: assigned ${policy.documents.length} child-specific extra document(s) to ${name} (${childId})`,
     )
   })
 
@@ -393,17 +449,23 @@ export async function apply(ctx, rawConfig = {}) {
   function evaluateFor(session, { withTokens = false } = {}) {
     const scope = scopeFor(session)
     const projectionState = projection.stateOf(session)
+    const rootSession = rootSessionId(session.id)
+    const lineage = {
+      scope,
+      rootSessionId: rootSession,
+      isSubagent: rootSession !== String(session.id),
+    }
     const result = evaluateSession({
-      options: optionsForSession(session.id),
+      options: effectiveOptionsFor(session.id),
       scope,
       projection: projectionState,
-      active: activeSessions.has(String(session.id)),
+      active: activeSessions.has(rootSession),
     })
-    if (!withTokens) return { ...result, scope }
+    if (!withTokens) return { ...result, ...lineage }
     try {
       const tokenMeter = ctx.get('tokenMeter')
       if (tokenMeter === undefined || typeof tokenMeter.measure !== 'function') {
-        return { ...result, scope, tokenUsage: { available: false } }
+        return { ...result, ...lineage, tokenUsage: { available: false } }
       }
       const measurement = tokenMeter.measure(session)
       const pressure = typeof tokenMeter.contextPressure === 'function'
@@ -436,9 +498,9 @@ export async function apply(ctx, rawConfig = {}) {
         }
         return item
       })
-      return { ...result, items, scope, tokenUsage: { available: true, contextWindow } }
+      return { ...result, items, ...lineage, tokenUsage: { available: true, contextWindow } }
     } catch (error) {
-      return { ...result, scope, tokenUsage: { available: false, error: describeError(error) } }
+      return { ...result, ...lineage, tokenUsage: { available: false, error: describeError(error) } }
     }
   }
 
@@ -469,7 +531,7 @@ export async function apply(ctx, rawConfig = {}) {
   const toolGuard = (exec) => {
     const agent = exec.agent
     if (agent === undefined
-      || !activeSessions.has(String(agent.session.id))
+      || !isSessionActive(agent.session.id)
       || ALLOWED_WHILE_PENDING.has(exec.name)) return undefined
     try {
       const status = evaluateFor(agent.session)
@@ -493,7 +555,7 @@ export async function apply(ctx, rawConfig = {}) {
   // entries before calling the model; the projection then records receipts.
   ctx.on('agent/pre-step', async (payload, next) => {
     const decision = await next()
-    if (decision.kind !== 'enter' || !activeSessions.has(String(payload.agent.session.id))) return decision
+    if (decision.kind !== 'enter' || !isSessionActive(payload.agent.session.id)) return decision
     try {
       const status = evaluateFor(payload.agent.session)
       if (status.scopeKind !== 'project' || status.ready) return decision
@@ -523,7 +585,7 @@ export async function apply(ctx, rawConfig = {}) {
    * current record before it is appended to its agentDocuments.
    */
   async function addRequiredReadingDocuments(agent, rawPaths) {
-    if (!activeSessions.has(String(agent.session.id))) {
+    if (!isSessionActive(agent.session.id)) {
       throw new Error('本会话的必读门开关没有打开，不能补充文档。请先在右侧“必读门”里启用本会话。')
     }
     if (!Array.isArray(rawPaths) || rawPaths.length === 0 || rawPaths.length > 20) {
@@ -543,6 +605,7 @@ export async function apply(ctx, rawConfig = {}) {
     const project = freshScope.root
     const currentList = sessionListFor(sessionId)
     const existingAgent = currentList.agentDocuments
+    const inheritedKeys = new Set(inheritedDocumentsFor(sessionId))
     const userEntries = resolveDocuments({ ...options, ...currentList, agentDocuments: [] }, project)
     const userKeys = new Set(userEntries.map(entry => entry.key))
     const existingKeys = new Set(existingAgent.map(value => canonicalPathKey(value)))
@@ -555,6 +618,10 @@ export async function apply(ctx, rawConfig = {}) {
       if (resolved.ok === false) throw new Error(`不能补充 ${trimmed}：${resolved.message}`)
       const inspected = inspectDocument(resolved, options.maxTotalBytes)
       if (inspected.ok === false) throw new Error(`不能补充 ${trimmed}：${inspected.message}`)
+      if (inheritedKeys.has(inspected.key)) {
+        skipped.push(`${trimmed}（已由上级会话指定给子代理必读，不重复添加）`)
+        continue
+      }
       if (userKeys.has(inspected.key)) {
         skipped.push(`${trimmed}（已由用户指定，不重复添加）`)
         continue
@@ -575,7 +642,12 @@ export async function apply(ctx, rawConfig = {}) {
       { ...options, ...currentList },
       project.realRoot,
     )
-    const candidateOptions = { ...options, ...currentList, agentDocuments: nextAgentDocuments }
+    const candidateOptions = {
+      ...options,
+      ...currentList,
+      agentDocuments: nextAgentDocuments,
+      inheritedDocuments: [...inheritedKeys],
+    }
     if (additions.length > 0) {
       const after = evaluateSession({
         options: candidateOptions,
@@ -607,32 +679,28 @@ export async function apply(ctx, rawConfig = {}) {
   }
 
   /**
-   * Parent-authored decision for exactly one future child. The registration is
-   * in-memory until subagent/start publishes the child; the child's resulting
-   * switch, private list, and explicit-delegation marker are then durable.
+   * Optional child-specific additions for one future child. Common documents
+   * are inherited automatically from the main Session's per-document
+   * subagent switches; this registration only assigns that named child's
+   * private extras. Without it the child still follows the shared switch and
+   * inherited common list, with an empty private list.
    */
   async function registerChildPolicy(agent, args) {
     if (agent === undefined) throw new Error(`${CHILD_POLICY_TOOL_NAME} 需要调用方智能体。`)
     const parentId = String(agent.session.id)
-    if (!activeSessions.has(parentId)) {
-      throw new Error('当前会话的必读门没有打开，不能为子代理登记必读策略。请先由用户在当前会话打开开关。')
+    if (!isSessionActive(parentId)) {
+      throw new Error('当前会话属于未启用的必读门，不能为子代理登记专属追加文档。请先由用户在最高层主会话打开开关。')
     }
     const name = args?.name
     if (typeof name !== 'string' || !CHILD_NAME_PATTERN.test(name) || name === 'lead') {
       throw new Error('name 必须是 1 到 32 位小写字母、数字或连字符，以字母开头，且不能是保留名 lead。')
     }
-    const enabled = args?.enabled
-    if (typeof enabled !== 'boolean') throw new Error('enabled 必须是布尔值：true 为子代理启用独立的必读门，false 为不启用。')
     const rawPaths = args?.paths
-    if (enabled) {
-      if (!Array.isArray(rawPaths) || rawPaths.length === 0 || rawPaths.length > 20) {
-        throw new Error('启用子代理必读门时，paths 必须是包含 1 到 20 个文档路径的字符串数组。')
-      }
-      if (rawPaths.some(value => typeof value !== 'string' || value.trim() === '')) {
-        throw new Error('paths 里的每一项必须是非空字符串。')
-      }
-    } else if (rawPaths !== undefined && (!Array.isArray(rawPaths) || rawPaths.length > 0)) {
-      throw new Error('enabled 为 false 时子代理清单为空，不要传 paths；需要必读文档时请把 enabled 设为 true。')
+    if (!Array.isArray(rawPaths) || rawPaths.length === 0 || rawPaths.length > 20) {
+      throw new Error('paths 必须是包含 1 到 20 个文档路径的字符串数组；本工具只用于追加子代理的专属文档。')
+    }
+    if (rawPaths.some(value => typeof value !== 'string' || value.trim() === '')) {
+      throw new Error('paths 里的每一项必须是非空字符串。')
     }
     const scope = scopeForWith(agent.session)
     if (scope.kind !== 'project') {
@@ -640,43 +708,62 @@ export async function apply(ctx, rawConfig = {}) {
         ? '当前会话在另一台执行主机上，不能在这里为子代理指定本机必读文档。'
         : '当前会话没有可用的本机项目根目录，不能为子代理指定必读文档。')
     }
+    const alreadyCommon = new Set(inheritedDocumentsForChildOf(parentId))
     const documents = []
-    if (enabled) {
-      const seen = new Set()
-      for (const raw of rawPaths) {
-        const trimmed = raw.trim()
-        const resolved = resolveAgentCandidate(trimmed, scope.root)
-        if (resolved.ok === false) throw new Error(`不能把 ${trimmed} 分配给子代理：${resolved.message}`)
-        const inspected = inspectDocument(resolved, options.maxTotalBytes)
-        if (inspected.ok === false) throw new Error(`不能把 ${trimmed} 分配给子代理：${inspected.message}`)
-        if (seen.has(inspected.key)) continue
-        seen.add(inspected.key)
-        documents.push(inspected.displayPath)
+    const skipped = []
+    const seen = new Set()
+    for (const raw of rawPaths) {
+      const trimmed = raw.trim()
+      const resolved = resolveAgentCandidate(trimmed, scope.root)
+      if (resolved.ok === false) throw new Error(`不能把 ${trimmed} 分配给子代理：${resolved.message}`)
+      const inspected = inspectDocument(resolved, options.maxTotalBytes)
+      if (inspected.ok === false) throw new Error(`不能把 ${trimmed} 分配给子代理：${inspected.message}`)
+      if (alreadyCommon.has(inspected.key)) {
+        skipped.push(`${trimmed}（已由主会话或上级会话要求所有子代理必读，无需追加）`)
+        continue
       }
+      if (seen.has(inspected.key)) {
+        skipped.push(`${trimmed}（本次请求内重复）`)
+        continue
+      }
+      seen.add(inspected.key)
+      documents.push(inspected.displayPath)
     }
-    const list = enabled ? normalizeSessionList({ agentDocuments: documents }) : emptySessionList()
-    if (enabled) {
+    if (documents.length > 0) {
       const after = evaluateSession({
-        options: { ...options, ...list },
+        options: {
+          ...options,
+          documents: [],
+          agentDocuments: documents,
+          disabledDocuments: [],
+          subagentDocuments: [],
+          inheritedDocuments: [...alreadyCommon],
+        },
         scope,
         projection: { receipts: [] },
         active: true,
       })
       if (after.overLimit) {
-        throw new Error(`为子代理指定的清单合计 ${after.pendingBytes} 字节，超过单次注入上限 ${options.maxTotalBytes} 字节；本次没有登记，请减少子代理的文档。`)
+        throw new Error(`追加专属文档后，子代理的待读文档合计 ${after.pendingBytes} 字节，超过单次注入上限 ${options.maxTotalBytes} 字节；本次没有登记，请减少子代理的专属文档。`)
       }
+      const policies = pendingChildPolicies.get(parentId) ?? new Map()
+      policies.set(name, { documents })
+      pendingChildPolicies.set(parentId, policies)
     }
-    const policies = pendingChildPolicies.get(parentId) ?? new Map()
-    policies.set(name, { enabled, list })
-    pendingChildPolicies.set(parentId, policies)
-    const prefix = `已为即将创建的子代理“${name}”登记必读策略。`
-    const text = enabled
-      ? `${prefix}启用必读门，只使用下面这份新的独立清单，不继承主代理的清单：\n`
-        + `${documents.map(document => `- ${document}`).join('\n')}\n`
-        + `现在调用 subagent 或 subagent_fork 时，必须把 name 参数设为 "${name}"。这份登记只用于一次成功的派生，之后需要为下一个子代理重新决定。`
-      : `${prefix}不启用必读门；该子代理清单为空，不继承主代理的清单，不会自动注入或拦截工具。`
-        + `\n现在调用 subagent 或 subagent_fork 时，必须把 name 参数设为 "${name}"。这份登记只用于一次成功的派生，之后需要为下一个子代理重新决定。`
-    return { name, enabled, documents, text }
+    const lines = []
+    if (documents.length > 0) {
+      lines.push(`已为即将创建的子代理“${name}”登记专属追加文档。公共必读文档会自动继承，无需在这里重复列出：\n${documents.map(document => `- ${document}`).join('\n')}`)
+    } else {
+      lines.push(`没有需要为子代理“${name}”追加的专属文档。`)
+    }
+    if (skipped.length > 0) lines.push(`未追加：\n${skipped.map(text => `- ${text}`).join('\n')}`)
+    lines.push('子代理跟随主会话的开关，并自动继承主会话逐项标记为“子代理必读”的公共文档；每个子代理还可以有自己的专属清单。')
+    if (documents.length > 0) {
+      lines.push(`如需使用这份专属追加，调用 subagent 或 subagent_fork 时把 name 设为 "${name}"。这份登记只用于一次成功的同名派生；不登记也可以正常派生子代理。`)
+    } else {
+      lines.push('本次没有待绑定登记，可直接按正常方式派生子代理。')
+    }
+    return { name, documents, skipped, text: lines.join('\n') }
   }
 
   /**
@@ -699,6 +786,7 @@ export async function apply(ctx, rawConfig = {}) {
     }
     const currentList = sessionListFor(sessionId)
     const currentOptions = { ...options, ...currentList }
+    const inheritedKeys = new Set(inheritedDocumentsFor(sessionId))
     const existingEntries = resolveDocuments({ ...currentOptions, agentDocuments: [] }, freshScope.root)
     const existingKeys = new Set(existingEntries.map(entry => entry.key))
     const additions = []
@@ -710,6 +798,10 @@ export async function apply(ctx, rawConfig = {}) {
       if (resolved.ok === false) throw new Error(`不能添加 ${trimmed}：${resolved.message}`)
       const inspected = inspectDocument(resolved, options.maxTotalBytes)
       if (inspected.ok === false) throw new Error(`不能添加 ${trimmed}：${inspected.message}`)
+      if (inheritedKeys.has(inspected.key)) {
+        skipped.push(`${trimmed}（已由上级会话指定给子代理必读，无需重复添加）`)
+        continue
+      }
       if (existingKeys.has(inspected.key) || requestedKeys.has(inspected.key)) {
         skipped.push(`${trimmed}（已在用户清单）`)
         continue
@@ -788,6 +880,7 @@ export async function apply(ctx, rawConfig = {}) {
       ...currentList,
       documents: remaining,
       disabledDocuments: currentList.disabledDocuments.filter(key => key !== target.key),
+      subagentDocuments: currentList.subagentDocuments.filter(key => key !== target.key),
     })
     return jsonResponse({ ok: true, removed: target.displayPath })
   }
@@ -825,6 +918,9 @@ export async function apply(ctx, rawConfig = {}) {
     if (target === undefined) {
       return jsonResponse({ ok: false, error: '当前项目清单里没有这个文档。' }, 404)
     }
+    if (target.origin === 'inherited') {
+      return jsonResponse({ ok: false, error: '这份文档是上级会话指定给子代理的公共必读文档，不能在子代理里单独禁用；请在指定它的会话中关闭“子代理必读”。' }, 409)
+    }
     const currentList = sessionListFor(agent.session.id)
     saveSessionList(agent.session.id, {
       ...currentList,
@@ -833,6 +929,39 @@ export async function apply(ctx, rawConfig = {}) {
         : currentList.disabledDocuments.filter(key => key !== target.key),
     })
     return jsonResponse({ ok: true, disabled: body.disabled, key: target.key })
+  }
+
+  async function setDocumentSubagentRequired(body) {
+    const sessionId = body?.sessionId
+    if (typeof sessionId !== 'string' || sessionId.length === 0) {
+      return jsonResponse({ ok: false, error: '缺少 sessionId。' }, 400)
+    }
+    if (typeof body?.key !== 'string' || body.key.length === 0) {
+      return jsonResponse({ ok: false, error: '缺少要设置子代理必读状态的文档标识。' }, 400)
+    }
+    if (typeof body?.required !== 'boolean') {
+      return jsonResponse({ ok: false, error: 'required 必须是布尔值。' }, 400)
+    }
+    const agent = ctx.agents.get(sessionId)
+    if (agent === undefined) {
+      return jsonResponse({ ok: false, error: '这个会话当前没有加载。' }, 404)
+    }
+    const status = evaluateFor(agent.session)
+    const target = status.items.find(item => item.key === body.key)
+    if (target === undefined) {
+      return jsonResponse({ ok: false, error: '当前项目清单里没有这个文档。' }, 404)
+    }
+    if (target.origin === 'inherited') {
+      return jsonResponse({ ok: false, error: '这份文档是上级会话指定给子代理的公共文档，它的子代理必读范围由上级会话的开关控制。' }, 409)
+    }
+    const currentList = sessionListFor(agent.session.id)
+    saveSessionList(agent.session.id, {
+      ...currentList,
+      subagentDocuments: body.required
+        ? normalizeSubagentDocuments([...currentList.subagentDocuments, target.key])
+        : currentList.subagentDocuments.filter(key => key !== target.key),
+    })
+    return jsonResponse({ ok: true, subagentRequired: body.required, key: target.key })
   }
 
   async function pickNativeDocumentsForSession(body) {
@@ -869,7 +998,7 @@ export async function apply(ctx, rawConfig = {}) {
     name: ADD_TOOL_NAME,
     description: [
       '把额外需要阅读的文档加入当前项目的“Agent 补充”必读清单。',
-      '只能新增，不能删除或修改用户手动指定的路径；与用户指定文档或已补充文档重复时不会重复添加。',
+      '只能新增，不能删除或修改用户手动指定的路径；与用户指定文档、已补充文档或上级已经要求子代理必读的公共文档重复时不会重复添加。',
       '只接受当前项目根目录内的普通 UTF-8 文档文件；文件必须存在且可完整读取。新文档会在下一次模型请求前注入。',
     ].join(''),
     parameters: {
@@ -911,9 +1040,10 @@ export async function apply(ctx, rawConfig = {}) {
   ctx.effect(() => ctx.tools.register({
     name: CHILD_POLICY_TOOL_NAME,
     description: [
-      '主代理专用的子代理必读委派工具。当前会话的必读门开启时，每次调用 subagent 或 subagent_fork 创建新子代理之前，必须先调用本工具，为主代理即将创建的那个子代理明确决定是否启用必读门。',
-      '子代理不继承主代理的开关或必读清单。enabled:true 时必须用 paths 给出这个子代理专用的新清单（1 到 20 份当前项目根目录内的可读 UTF-8 文档），该清单会独立保存到那个子代理；enabled:false 时不要传 paths，子代理不启用必读门且清单为空。',
-      '必须为本工具指定一个子代理唯一名称；返回后，紧接着调用 subagent 或 subagent_fork 时把 name 参数设为同一个名称。没有先登记匹配决策的派生会被拒绝。每个名称的登记只供一次成功的派生使用，下一个子代理要重新决定。',
+      '可选地为即将创建的一个子代理追加它独有的必读文档。',
+      '子代理的开关跟随最高层主会话统一生效，并自动继承主会话及上级会话逐项标记为“子代理必读”的公共文档；这些公共文档不需要在本工具里重复列出。',
+      '不调用本工具也可以正常派生子代理，此时该子代理仍要读公共文档，自己的专属清单为空。只有确实需要给这个子代理增加别人不需要的文档时才调用：name 是这个子代理的唯一名称，paths 是 1 到 20 份当前项目根目录内的可读 UTF-8 文档路径。',
+      '需要这份专属追加时，紧接着调用 subagent 或 subagent_fork，并把 name 参数设为同一个名称。一份登记只用于一次成功的同名派生。',
     ].join(''),
     parameters: {
       type: 'object',
@@ -923,17 +1053,13 @@ export async function apply(ctx, rawConfig = {}) {
           type: 'string',
           description: '此次子代理的唯一名称：1 到 32 位小写字母、数字或连字符，以字母开头，不能是 lead。随后调用 subagent 或 subagent_fork 时必须传入同一个 name。',
         },
-        enabled: {
-          type: 'boolean',
-          description: 'true：只为这个子代理启用必读门，并用 paths 指定它的独立清单；false：不为这个子代理启用必读门，其清单为空。',
-        },
         paths: {
           type: 'array',
           items: { type: 'string' },
-          description: '仅 enabled:true 时必填。这个子代理自己的必读文档路径，绝对路径或相对于当前项目根目录，一次 1 到 20 份；不会读取或继承主代理的清单。',
+          description: '这个子代理独有的额外必读文档路径，绝对路径或相对于当前项目根目录，一次 1 到 20 份。公共子代理必读文档会自动继承，无需在这里列出。',
         },
       },
-      required: ['name', 'enabled'],
+      required: ['name', 'paths'],
     },
     output: {
       schema: {
@@ -941,11 +1067,11 @@ export async function apply(ctx, rawConfig = {}) {
         additionalProperties: false,
         properties: {
           name: { type: 'string', description: '已登记的子代理名称；随后调用派生子代理的工具时必须传入这个 name。' },
-          enabled: { type: 'boolean', description: '这个子代理是否启用必读门。' },
-          documents: { type: 'array', items: { type: 'string' }, description: '这个子代理独立的必读清单绝对路径；未启用时为空。' },
-          text: { type: 'string', description: '给模型看的登记结果和下一步必须怎样派生。' },
+          documents: { type: 'array', items: { type: 'string' }, description: '真正追加给这个子代理的专属文档绝对路径。' },
+          skipped: { type: 'array', items: { type: 'string' }, description: '因为已由公共规则覆盖或重复而没有追加的路径与原因。' },
+          text: { type: 'string', description: '给模型看的登记结果；没有实际追加时不会留下待绑定登记。' },
         },
-        required: ['name', 'enabled', 'documents', 'text'],
+        required: ['name', 'documents', 'skipped', 'text'],
       },
       render(_args, value) {
         return [{ type: 'text', text: value.text }]
@@ -955,32 +1081,8 @@ export async function apply(ctx, rawConfig = {}) {
       return registerChildPolicy(exec?.agent, args)
     },
     isConcurrencySafe: () => false,
-    presentCall: () => ({ card: 'generic', title: '登记子代理必读策略', kind: 'other' }),
-  }), 'required-reading: child delegation policy tool')
-
-  ctx.on('tools/pre-execute', async (exec, next) => {
-    if (exec?.agent === undefined || !SUBAGENT_TOOL_NAMES.has(exec.name)) return next()
-    const parent = exec.agent
-    const parentId = String(parent.session.id)
-    if (!activeSessions.has(parentId)) return next()
-    let status
-    try {
-      status = evaluateFor(parent.session)
-    } catch {
-      // Leave diagnostics to the required-reading guard, which fails closed.
-      return next()
-    }
-    if (!status.ready) return next()
-    const name = exec.arguments?.name
-    if (typeof name === 'string' && pendingChildPolicies.get(parentId)?.has(name)) return next()
-    return {
-      kind: 'deny',
-      reason: `当前会话的必读门已开启。每次派生新子代理前，必须先调用 ${CHILD_POLICY_TOOL_NAME}：`
-        + '用 enabled:true 并给出这个子代理专用的新 paths 清单，或用 enabled:false 决定不为它启用。'
-        + `子代理不继承主代理的开关或清单；调用 ${exec.name} 时还必须把 name 设为 ${CHILD_POLICY_TOOL_NAME} 返回的同一个名称。`
-        + '没有先登记这次派生的决策，子代理不会创建。',
-    }
-  })
+    presentCall: () => ({ card: 'generic', title: '追加子代理专属必读文档', kind: 'other' }),
+  }), 'required-reading: optional child-specific additions tool')
 
   function jsonResponse(value, status = 200) {
     return new Response(JSON.stringify(value), {
@@ -1060,6 +1162,7 @@ export async function apply(ctx, rawConfig = {}) {
         selectable,
         alreadyConfigured: existing?.origin === 'user',
         alreadyAgent: existing?.origin === 'agent',
+        alreadyInherited: existing?.origin === 'inherited',
         ...selectable ? {} : { reason: inspected.message },
       })
     }
@@ -1083,15 +1186,19 @@ export async function apply(ctx, rawConfig = {}) {
             ...publicEvaluation(evaluation),
           }
         } catch (error) {
+          const rootSession = rootSessionId(sessionId)
+          const active = isSessionActive(sessionId)
           session = {
             id: sessionId,
             live: true,
             status: agent.status,
             scopeKind: 'error',
-            active: activeSessions.has(String(sessionId)),
+            active,
+            rootSessionId: rootSession,
+            isSubagent: rootSession !== String(sessionId),
             items: [],
             ready: false,
-            blocking: activeSessions.has(String(sessionId)),
+            blocking: active,
             error: describeError(error),
           }
         }
@@ -1118,6 +1225,11 @@ export async function apply(ctx, rawConfig = {}) {
     if (agent === undefined) {
       return jsonResponse({ ok: false, error: '这个会话当前没有加载。' }, 404)
     }
+    const effectiveId = String(agent.session.id)
+    const rootId = rootSessionId(effectiveId)
+    if (rootId !== effectiveId) {
+      return jsonResponse({ ok: false, error: '子代理的必读门跟随主会话统一开关，不能单独修改；请在主会话的“必读门”面板切换。' }, 409)
+    }
     if (body.enabled) {
       const scope = scopeFor(agent.session)
       if (scope.kind !== 'project') {
@@ -1127,16 +1239,19 @@ export async function apply(ctx, rawConfig = {}) {
       }
     }
     if (body.enabled) {
-      activeSessions.add(sessionId)
+      activeSessions.add(rootId)
     } else {
-      activeSessions.delete(sessionId)
-      clearPendingChildPolicies(sessionId)
+      activeSessions.delete(rootId)
+      clearPendingChildPolicies(rootId)
     }
     persistRecordStore()
+    const affected = new Set([...store.sessionLists.keys(), ...liveAgents().map(candidate => String(candidate.id)), rootId])
+    const affectedSessions = [...affected].filter(id => rootSessionId(id) === rootId).sort()
     return jsonResponse({
       ok: true,
       active: body.enabled,
-      affectedSessions: [sessionId],
+      rootSessionId: rootId,
+      affectedSessions,
       persisted: sessionSwitchesPersist,
     })
   }
@@ -1173,6 +1288,7 @@ export async function apply(ctx, rawConfig = {}) {
         freshScope.root.realRoot,
       ),
       disabledDocuments: currentList.disabledDocuments.filter(key => key !== target.key),
+      subagentDocuments: currentList.subagentDocuments.filter(key => key !== target.key),
     })
     return jsonResponse({ ok: true, removed: target.displayPath })
   }
@@ -1186,8 +1302,8 @@ export async function apply(ctx, rawConfig = {}) {
     if (agent === undefined) {
       return jsonResponse({ ok: false, error: '这个会话当前没有加载，无法发送阅读消息。' }, 404)
     }
-    if (!activeSessions.has(String(sessionId))) {
-      return jsonResponse({ ok: false, error: '本会话的必读门开关没有打开，请先在右侧“必读门”里启用本会话。' }, 409)
+    if (!isSessionActive(sessionId)) {
+      return jsonResponse({ ok: false, error: '当前会话所属的必读门开关没有打开，请先在主会话右侧的“必读门”里启用。' }, 409)
     }
     let status
     try {
@@ -1290,6 +1406,7 @@ export async function apply(ctx, rawConfig = {}) {
             if (body?.action === 'removeUser') return await removeUserDocument(body)
             if (body?.action === 'removeAgent') return await removeAgentDocument(body)
             if (body?.action === 'setDocumentDisabled') return await setDocumentDisabled(body)
+            if (body?.action === 'setDocumentSubagentRequired') return await setDocumentSubagentRequired(body)
             return jsonResponse({ ok: false, error: `未知动作：${String(body?.action)}` }, 400)
           } catch (error) {
             return jsonResponse({ ok: false, error: describeError(error) }, 500)

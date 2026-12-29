@@ -22,7 +22,7 @@ window.__ModuleLoader__.load({
 
     const zh = {
       'panel.title': '必读门',
-      'panel.description': '让当前会话自己的必读文档在开始和压缩后先进入模型上下文，未读完前拒绝实际操作。',
+      'panel.description': '让当前会话及其子代理的必读文档在开始和压缩后先进入各自的模型上下文，未读完前拒绝实际操作。',
       'panel.subtitle': '这里只看当前会话。必读文档由插件从磁盘完整注入；普通工具在全部必读项读完前会被拒绝。',
       'loading': '正在读取必读状态…',
       'refresh': '刷新状态',
@@ -44,10 +44,11 @@ window.__ModuleLoader__.load({
       'total.window': '窗口 {window} · {percent}%',
       'total.windowUnknown': '当前上下文窗口未知',
       'total.note': '合计是当前会话清单中启用文档的校准估算之和；禁用、不可读且没有估算值的文档不计入，已注入和尚未注入的文档分别按节点估算与预计值计算。它不包含历史里已保留的旧副本，也不代表整个会话的实际上下文或计费。',
-      'session.switch': '在本会话启用必读门',
-      'session.switchHint': '默认关闭。只有在这里打开后，插件才会在当前会话自动注入必读文档、在未读完前拒绝普通工具，并允许 agent 补充文档。此开关不自动传给子代理：当前会话开启时，每次派生子代理前，主代理都必须调用 required_reading_child 决定是否为那个子代理启用，并给启用的子代理指定独立清单。',
-      'session.enabled': '已在当前会话启用必读门。',
-      'session.disabled': '已关闭当前会话的必读门；已有日志不会被改动。',
+      'session.switch': '启用必读门（主会话统一控制所有子代理）',
+      'session.switchHint': '每个主会话默认关闭。主会话打开后，开关同步到整棵代理树：已经存在和以后派生的所有子代理、孙代理都自动生效；主会话关闭时，所有后代一起停止要求。子代理面板只显示同步状态，不能单独修改。',
+      'session.subagentHint': '这是子代理会话。必读门由最高层主会话统一开关：主会话开它就开，主会话关它就关，不能在这里单独修改。你仍可管理本会话自己的专属追加文档。',
+      'session.enabled': '已在主会话启用必读门；当前会话及其所有子代理已同步生效。',
+      'session.disabled': '已关闭主会话的必读门；所有子代理同步停止要求，已有日志不会被改动。',
       'session.toggleFailed': '切换会话开关失败：{error}',
       'session.storageMissing': '当前部署没有 profile 目录，会话开关和清单只在本次运行内有效。',
       'items.userTitle': '用户指定的必读文档',
@@ -56,12 +57,17 @@ window.__ModuleLoader__.load({
       'items.agentEmpty': 'Agent 目前没有补充文档。',
       'items.force': '强制读一次',
       'items.forceAll': '全部重读一次',
+      'items.subagentRequired': '子代理必读',
+      'items.subagentHint': '打开后，当前会话的所有后代都必须阅读这份文档。它与当前会话自己是否禁用这份文档互不影响。',
+      'items.inheritedTitle': '上级会话要求子代理必读的公共文档',
+      'items.inheritedEmpty': '上级会话目前没有指定公共的子代理必读文档。',
+      'items.inheritedNote': '这些公共文档由上级会话的“子代理必读”开关控制，所有下级子代理都要在自己的上下文中完整读完；不能在子代理这里禁用或移除。',
       'items.viewFile': '查看文件',
       'items.removeAgent': '移除 Agent 补充',
       'items.removeUser': '移除用户文档',
       'items.disable': '禁用必读',
       'items.enable': '启用必读',
-      'items.disableNote': '“禁用必读”不会删除条目；禁用的文档仍留在列表中，并被 Agent 补充接口视为已存在，但不会自动注入、阻挡工具或计入待读数量。',
+      'items.disableNote': '“禁用必读”不会删除条目；禁用的文档仍留在列表中，并被 Agent 补充接口视为已存在，但不会自动注入、阻挡工具或计入待读数量。“子代理必读”是另一个独立开关：它只决定当前会话的所有后代是否也必须阅读这份文档，不影响当前会话自己的必读要求。',
       'items.tokenNote': '这些数字是校准后的上下文占用估算。DSH tokenMeter 把所有文本按每 4 个字符约 1 个 token 计算；本机实测的服务商用量约为该字符估算的 2.4 倍，因此面板把已注入文档的 DSH 节点估算和尚未注入文档的预计值都统一乘以 2.4 后显示。百分比以当前模型上下文窗口为分母。实际用量会随中英文比例、代码密度和模型变化，逐文档数值仍是估算值，实际用量以服务商报告为准。',
       'items.note': '“强制读一次”会发送一条标明“不需要回复”的阅读消息；空闲会话开始新回合，运行中的会话排到下一步，模型仍可能简短确认。正文成功进入上下文后“已读”才会更新；人工点“查看文件”不算已读。',
       'item.status.read': '已读',
@@ -72,6 +78,9 @@ window.__ModuleLoader__.load({
       'item.disabledNotice': '已禁用必读：{path}',
       'item.enabledNotice': '已启用必读：{path}',
       'item.disableFailed': '切换禁用状态失败：{error}',
+      'item.subagentEnabledNotice': '已要求子代理必读：{path}',
+      'item.subagentDisabledNotice': '已取消对子代理的必读要求：{path}',
+      'item.subagentToggleFailed': '切换子代理必读状态失败：{error}',
       'item.size': '{size}',
       'item.context.measured': '估算 {tokens} tokens',
       'item.context.estimated': '预计 {tokens} tokens',
@@ -100,6 +109,8 @@ window.__ModuleLoader__.load({
       'picker.add': '添加',
       'picker.configured': '已在用户清单',
       'picker.agent': 'Agent 已补充；选择后会转为用户指定',
+      'picker.inherited': '上级会话已要求子代理必读，无需重复添加',
+      'picker.inheritedAction': '已要求',
       'picker.directory': '目录（仅用于继续筛选，不能单独作为必读项）',
       'picker.added': '已加入用户必读清单：{path}',
       'picker.addFailed': '添加文档失败：{error}',
@@ -119,7 +130,7 @@ window.__ModuleLoader__.load({
 
     const en = {
       'panel.title': 'Required reading',
-      'panel.description': 'Injects the current Session’s own required documents before work and after compaction; blocks ordinary tools until every enabled document is present.',
+      'panel.description': 'Injects required documents for this Session and its subagents before work and after compaction; blocks ordinary tools until each enabled document is present in the Session that needs it.',
       'panel.subtitle': 'This tab reads only the current Session. The plugin injects full documents from disk and rejects ordinary tools until every required document has been read.',
       'loading': 'Loading reading status…',
       'refresh': 'Refresh status',
@@ -141,10 +152,11 @@ window.__ModuleLoader__.load({
       'total.window': 'window {window} · {percent}%',
       'total.windowUnknown': 'Current context window unknown',
       'total.note': 'The total is the sum of calibrated estimates for enabled documents with values in this Session. Disabled documents and unreadable documents without estimates are excluded; injected and pending documents use node estimates and projected values respectively. It excludes older copies still retained in history and is not the actual context usage or billing of the whole Session.',
-      'session.switch': 'Enable required reading in this Session',
-      'session.switchHint': 'Off by default. Only after you switch it on here does the plugin inject required documents, block ordinary tools until they are read, and accept agent-added documents in this Session. This switch is not inherited by subagents: while it is on, before each spawn the parent agent must call required_reading_child and decide whether to enable that child and which private list it receives.',
-      'session.enabled': 'Required reading is enabled for this Session.',
-      'session.disabled': 'Required reading is off for this Session; existing history is unchanged.',
+      'session.switch': 'Enable required reading (main Session controls all subagents)',
+      'session.switchHint': 'Each main Session starts off. Turning it on applies the switch to the whole agent tree: all existing and future subagents and their descendants follow automatically. Turning it off stops the requirement for every descendant as well. Subagent panels mirror this state and cannot change it independently.',
+      'session.subagentHint': 'This is a subagent Session. The top-level main Session controls its gate for the whole tree; it turns on and off here automatically and cannot be changed independently. You can still manage this Session’s own extra documents.',
+      'session.enabled': 'Required reading is enabled in the main Session; this Session and all subagents now follow it.',
+      'session.disabled': 'Required reading is disabled in the main Session; all subagents stop requiring it as well. Existing history is unchanged.',
       'session.toggleFailed': 'Could not change the Session switch: {error}',
       'session.storageMissing': 'This deployment has no profile directory, so Session switches and lists last only for this run.',
       'items.userTitle': 'User-specified required documents',
@@ -153,12 +165,17 @@ window.__ModuleLoader__.load({
       'items.agentEmpty': 'The agent has not added any documents.',
       'items.force': 'Read once',
       'items.forceAll': 'Read all once',
+      'items.subagentRequired': 'Required for subagents',
+      'items.subagentHint': 'When on, every descendant of this Session must read this document. This is independent of whether this Session itself has the document disabled.',
+      'items.inheritedTitle': 'Shared subagent documents assigned by a parent Session',
+      'items.inheritedEmpty': 'No parent Session currently assigns shared subagent documents.',
+      'items.inheritedNote': 'These shared documents are controlled by a parent Session’s “Required for subagents” switches. Every descendant must read them in its own context; they cannot be disabled or removed from this subagent.',
       'items.viewFile': 'View file',
       'items.removeAgent': 'Remove agent addition',
       'items.removeUser': 'Remove user document',
       'items.disable': 'Disable required reading',
       'items.enable': 'Enable required reading',
-      'items.disableNote': '“Disable required reading” keeps the entry in the list. The agent supplement tool still treats it as existing, but the plugin will not inject it, block tools for it, or count it as pending.',
+      'items.disableNote': '“Disable required reading” keeps the entry in the list. The agent supplement tool still treats it as existing, but the plugin will not inject it, block tools for it, or count it as pending. “Required for subagents” is a separate switch: it only decides whether every descendant of this Session must read the document, without changing this Session’s own requirement.',
       'items.tokenNote': 'These numbers are calibrated context-usage estimates. DSH tokenMeter prices every text at about one token per four characters; measurements on this machine showed provider usage about 2.4× that character estimate, so the panel multiplies both the DSH node estimate for injected documents and the projected value for pending documents by 2.4. The percentage uses the current model context window as its denominator. Actual usage varies with the language mix, code density, and model, so per-document values remain estimates; provider-reported usage is authoritative.',
       'items.note': '“Read once” sends a reading message marked “no reply needed”; an idle Session starts a turn, while a running Session queues it for the next step. The model may still send a short acknowledgement. “Read” updates only after the content enters the Session context; viewing a file manually does not mark it read.',
       'item.status.read': 'Read',
@@ -169,6 +186,9 @@ window.__ModuleLoader__.load({
       'item.disabledNotice': 'Disabled required reading: {path}',
       'item.enabledNotice': 'Enabled required reading: {path}',
       'item.disableFailed': 'Could not change the disabled state: {error}',
+      'item.subagentEnabledNotice': 'Required subagent reading enabled for: {path}',
+      'item.subagentDisabledNotice': 'Required subagent reading disabled for: {path}',
+      'item.subagentToggleFailed': 'Could not change the subagent requirement: {error}',
       'item.size': '{size}',
       'item.context.measured': 'Estimate {tokens} tokens',
       'item.context.estimated': 'Projected {tokens} tokens',
@@ -197,6 +217,8 @@ window.__ModuleLoader__.load({
       'picker.add': 'Add',
       'picker.configured': 'Already in user list',
       'picker.agent': 'Already agent-added; adding moves it to user-specified',
+      'picker.inherited': 'Already required for subagents by a parent Session; no need to add it again',
+      'picker.inheritedAction': 'Inherited',
       'picker.directory': 'Folder (use it to continue filtering; it cannot be a required document by itself)',
       'picker.added': 'Added to the user required list: {path}',
       'picker.addFailed': 'Could not add the document: {error}',
@@ -319,6 +341,15 @@ window.__ModuleLoader__.load({
       itemMeta: { fontSize: 12, color: color.muted, wordBreak: 'break-word' },
       itemTokens: { fontSize: 12, color: color.label, whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' },
       itemStatus: { display: 'inline-flex' },
+      subagentToggle: { display: 'inline-flex', alignItems: 'center', gap: 5, flex: '0 0 auto' },
+      subagentToggleTrack: (on, disabled) => ({
+        width: 30, height: 16, borderRadius: 8, padding: 1, border: 'none',
+        background: on ? color.brand : color.idle, display: 'inline-flex', alignItems: 'center',
+        justifyContent: on ? 'flex-end' : 'flex-start', boxSizing: 'border-box', flex: '0 0 auto',
+        cursor: disabled ? 'default' : 'pointer', opacity: disabled ? 0.55 : 1,
+      }),
+      subagentToggleKnob: { width: 14, height: 14, borderRadius: 7, background: 'var(--dsw-alias-bg-base)' },
+      subagentToggleLabel: { fontSize: 11.5, color: color.muted, whiteSpace: 'nowrap' },
       itemActions: { display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 6, flexWrap: 'nowrap', flex: '0 0 auto', marginLeft: 'auto' },
       totalRow: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', paddingTop: 2 },
       totalLabel: { fontSize: 12, fontWeight: 600, color: color.label },
@@ -557,6 +588,24 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const setDocumentSubagentRequired = async (item, required) => {
+        setBusy(true)
+        try {
+          await post({ action: 'setDocumentSubagentRequired', key: item.key, required })
+          setNotice({
+            tone: 'ok',
+            text: format(t(required ? 'item.subagentEnabledNotice' : 'item.subagentDisabledNotice'), {
+              path: item.relativePath || item.displayPath,
+            }),
+          })
+          await load()
+        } catch (error) {
+          setNotice({ tone: 'error', text: format(t('item.subagentToggleFailed'), { error: String(error?.message ?? error) }) })
+        } finally {
+          setBusy(false)
+        }
+      }
+
       const viewFile = (item) => {
         if (!item.valid || typeof openFile !== 'function') return
         try {
@@ -688,11 +737,12 @@ window.__ModuleLoader__.load({
         : null
       const canForceAll = live && active && session.scopeKind === 'project'
         && enabledItems.length > 0 && enabledItems.every(item => item.valid)
-      const canToggle = live && session.scopeKind === 'project'
+      const canToggle = live && session.scopeKind === 'project' && session.isSubagent !== true
       const canSearch = live && session.scopeKind === 'project'
       const rootLabel = session?.projectRoot?.realRoot ?? session?.projectRoot?.configuredRoot
       const listboxId = `required-reading-search-listbox-${sessionId ?? 'session'}`
-      const userItems = items.filter(item => item.origin !== 'agent')
+      const inheritedItems = items.filter(item => item.origin === 'inherited')
+      const userItems = items.filter(item => item.origin === 'user')
       const agentItems = items.filter(item => item.origin === 'agent')
 
       const renderDocumentItem = (item, index) => {
@@ -718,6 +768,9 @@ window.__ModuleLoader__.load({
         const viewDisabled = !item.valid || typeof openFile !== 'function'
         const forceDisabled = busy || !live || !active || !item.valid
         const mutateDisabled = busy || !live
+        const inherited = item.origin === 'inherited'
+        const subagentChecked = inherited || item.subagentRequired === true
+        const subagentDisabled = mutateDisabled || inherited
         return h('div', { key: item.key ?? index, style: styles.item },
           h('div', { style: styles.itemInfo },
             h('span', { style: styles.docPath, title: item.displayPath }, item.relativePath || item.displayPath),
@@ -726,7 +779,21 @@ window.__ModuleLoader__.load({
             tokenSummary === null
               ? null
               : h('span', { style: styles.itemTokens, title: t('items.tokenNote') }, tokenSummary),
-            h('span', { style: styles.itemStatus }, h(StatusBadge, { t, status: item.status }))),
+            h('span', { style: styles.itemStatus }, h(StatusBadge, { t, status: item.status })),
+            h('span', { style: styles.subagentToggle },
+              h('button', {
+                type: 'button',
+                role: 'switch',
+                'aria-checked': subagentChecked ? 'true' : 'false',
+                'aria-label': `${t('items.subagentRequired')}：${item.relativePath || item.displayPath}`,
+                title: t('items.subagentHint'),
+                disabled: subagentDisabled,
+                onClick: () => {
+                  if (!subagentDisabled) setDocumentSubagentRequired(item, !subagentChecked)
+                },
+                style: styles.subagentToggleTrack(subagentChecked, subagentDisabled),
+              }, h('span', { style: styles.subagentToggleKnob })),
+              h('span', { style: styles.subagentToggleLabel }, t('items.subagentRequired')))),
           h('div', { style: styles.itemActions },
             h('button', {
               type: 'button',
@@ -740,14 +807,14 @@ window.__ModuleLoader__.load({
               onClick: () => { force(item.key) },
               style: styles.button(false, forceDisabled),
             }, t('items.force')),
-            h('button', {
+            inherited ? null : h('button', {
               type: 'button',
               'aria-pressed': item.disabled ? 'true' : 'false',
               disabled: mutateDisabled,
               onClick: () => { setDocumentDisabled(item, !item.disabled) },
               style: styles.button(false, mutateDisabled),
             }, t(item.disabled ? 'items.enable' : 'items.disable')),
-            h('button', {
+            inherited ? null : h('button', {
               type: 'button',
               disabled: mutateDisabled,
               onClick: () => { removeDocumentEntry(item) },
@@ -769,7 +836,7 @@ window.__ModuleLoader__.load({
           h('div', { style: styles.sectionTitle }, t('summary.title')),
           h(Switch, {
             label: t('session.switch'),
-            hint: t('session.switchHint'),
+            hint: session?.isSubagent === true ? t('session.subagentHint') : t('session.switchHint'),
             checked: active,
             disabled: busy || !canToggle,
             onChange: (value) => { toggleSessionActive(value) },
@@ -854,7 +921,7 @@ window.__ModuleLoader__.load({
                       : searchItems.length === 0
                         ? h('div', { style: styles.hint }, t('picker.empty'))
                         : searchItems.map((item, index) => {
-                          const fileBlocked = item.kind === 'file' && (!item.selectable || item.alreadyConfigured)
+                          const fileBlocked = item.kind === 'file' && (!item.selectable || item.alreadyConfigured || item.alreadyInherited)
                           const blocked = busy || fileBlocked
                           const isActive = index === scrollIndex
                           return h('div', {
@@ -872,6 +939,8 @@ window.__ModuleLoader__.load({
                                 ? t('picker.directory')
                                 : !item.selectable
                                   ? item.reason
+                                  : item.alreadyInherited
+                                    ? t('picker.inherited')
                                   : item.alreadyAgent
                                     ? t('picker.agent')
                                     : item.alreadyConfigured
@@ -885,7 +954,9 @@ window.__ModuleLoader__.load({
                             style: styles.button(item.kind === 'file' && !fileBlocked, blocked),
                           }, item.kind === 'directory'
                             ? t('picker.enter')
-                            : item.alreadyConfigured ? t('picker.configured') : t('picker.add')))
+                            : item.alreadyInherited
+                              ? t('picker.inheritedAction')
+                              : item.alreadyConfigured ? t('picker.configured') : t('picker.add')))
                         })
                 )
                 : null),
@@ -914,6 +985,15 @@ window.__ModuleLoader__.load({
               onClick: save,
               style: styles.button(true, busy || !state.editable),
             }, t('config.save')))),
+
+        inheritedItems.length > 0 || session?.isSubagent === true
+          ? h('div', { style: styles.section },
+            h('div', { style: styles.sectionTitle }, t('items.inheritedTitle')),
+            inheritedItems.length === 0
+              ? h('div', { style: styles.hint }, t('items.inheritedEmpty'))
+              : inheritedItems.map(renderDocumentItem),
+            h('div', { style: styles.hint }, t('items.inheritedNote')))
+          : null,
 
         h('div', { style: styles.section },
           h('div', { style: styles.row },

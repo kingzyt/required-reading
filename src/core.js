@@ -54,10 +54,12 @@ export function normalizeSessionList(raw) {
   }
   const agentDocuments = normalizeAgentDocuments(source.agentDocuments)
   const disabledDocuments = normalizeDisabledDocuments(source.disabledDocuments)
+  const subagentDocuments = normalizeSubagentDocuments(source.subagentDocuments)
   return {
     documents: uniqueStrings(documents),
     agentDocuments,
     disabledDocuments,
+    subagentDocuments,
   }
 }
 
@@ -79,6 +81,18 @@ export function normalizeAgentDocuments(raw) {
 
 /** Disabled-required markers are canonical absolute path keys, kept apart from the lists. */
 export function normalizeDisabledDocuments(raw) {
+  const out = []
+  for (const value of Array.isArray(raw) ? raw : []) {
+    if (typeof value !== 'string') continue
+    const trimmed = value.trim()
+    if (!trimmed || !path.isAbsolute(trimmed)) continue
+    out.push(pathKeyOf(path.resolve(trimmed)))
+  }
+  return uniqueStrings(out)
+}
+
+/** Canonical absolute-path keys of this Session's documents shared with all its descendants. */
+export function normalizeSubagentDocuments(raw) {
   const out = []
   for (const value of Array.isArray(raw) ? raw : []) {
     if (typeof value !== 'string') continue
@@ -199,14 +213,17 @@ function resolveEntry(configuredPath, origin, project) {
 }
 
 /**
- * Resolve user documents and agent additions for one project. User entries
- * always win a path collision. Entries outside this Session's project root
- * belong to other projects (or are unusable paths) and are not displayed here.
+ * Resolve inherited subagent documents, user documents, and agent additions
+ * for one project. An inherited requirement wins a path collision so a child
+ * cannot hide a common document by duplicating it locally. Entries outside
+ * this Session's project root belong to other projects (or are unusable paths)
+ * and are not displayed here.
  */
 export function resolveDocuments(options, project) {
   const entries = []
   const seen = new Set()
   const groups = [
+    { origin: 'inherited', paths: options.inheritedDocuments ?? [] },
     { origin: 'user', paths: options.documents ?? [] },
     { origin: 'agent', paths: options.agentDocuments ?? [] },
   ]
@@ -336,15 +353,27 @@ export function evaluateSession({ options, scope, projection, active = false }) 
   }
   const receipts = new Map((projection?.receipts ?? []).map(receipt => [receipt.path, receipt]))
   const disabledKeys = new Set(options.disabledDocuments ?? [])
+  const subagentKeys = new Set(options.subagentDocuments ?? [])
   const entries = resolveDocuments(options, scope.root)
   let pendingBytes = 0
   const missingValid = []
   const items = []
   for (const entry of entries) {
     const inspected = inspectDocument(entry, options.maxTotalBytes)
-    const disabled = disabledKeys.has(entry.key)
+    const inherited = entry.origin === 'inherited'
+    // A shared child requirement is controlled by the ancestor that declared
+    // it. A child's own disabled marker never hides it; the two scopes are
+    // independent.
+    const disabled = !inherited && disabledKeys.has(entry.key)
+    const subagentRequired = inherited || subagentKeys.has(entry.key)
     if (!inspected.ok) {
-      items.push({ ...publicItem(inspected, 'unreadable'), status: disabled ? 'disabled' : 'unreadable', disabled })
+      items.push({
+        ...publicItem(inspected, 'unreadable'),
+        status: disabled ? 'disabled' : 'unreadable',
+        disabled,
+        inherited,
+        subagentRequired,
+      })
       continue
     }
     const receipt = receipts.get(inspected.key)
@@ -361,7 +390,7 @@ export function evaluateSession({ options, scope, projection, active = false }) 
       pendingBytes += inspected.bytes
       missingValid.push(inspected)
     }
-    items.push({ ...publicItem(inspected, status, receipt), disabled })
+    items.push({ ...publicItem(inspected, status, receipt), disabled, inherited, subagentRequired })
   }
   const overLimit = pendingBytes > options.maxTotalBytes
   const requiredItems = items.filter(item => !item.disabled)
@@ -585,7 +614,9 @@ export function formatDenial(evaluation) {
   for (const item of evaluation.items) {
     if (item.status === 'read' || item.status === 'disabled') continue
     const label = item.relativePath || item.displayPath || item.configuredPath
-    const source = item.origin === 'agent' ? '（Agent 补充）' : ''
+    const source = item.origin === 'agent'
+      ? '（Agent 补充）'
+      : item.origin === 'inherited' ? '（主会话指定给子代理）' : ''
     if (item.status === 'pending') lines.push(`- ${label}${source}：尚未注入当前内容。`)
     else if (item.status === 'changed') lines.push(`- ${label}${source}：磁盘内容已变化，旧回执失效。`)
     else lines.push(`- ${label}${source}：${item.message || '当前不可读。'}`)

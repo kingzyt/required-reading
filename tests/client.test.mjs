@@ -221,10 +221,19 @@ test('client registers its module, bilingual dictionaries, and one right sidebar
   assert.equal(en['total.title'], 'Documents total')
   assert.match(zh['total.note'], /禁用、不可读/u)
   assert.match(en['total.note'], /Disabled documents and unreadable documents/u)
-  assert.match(zh['session.switchHint'], /不自动传给子代理/u)
-  assert.match(zh['session.switchHint'], /required_reading_child/u)
-  assert.match(en['session.switchHint'], /not inherited by subagents/iu)
-  assert.match(en['session.switchHint'], /required_reading_child/u)
+  assert.match(zh['session.switchHint'], /所有子代理、孙代理都自动生效/u)
+  assert.match(zh['session.switchHint'], /不能单独修改/u)
+  assert.equal(zh['session.switchHint'].includes('不自动传给子代理'), false)
+  assert.match(en['session.switchHint'], /all existing and future subagents and their descendants follow automatically/iu)
+  assert.match(en['session.switchHint'], /cannot change it independently/iu)
+  assert.match(zh['session.subagentHint'], /跟随|统一开关/u)
+  assert.match(en['session.subagentHint'], /cannot be changed independently/iu)
+  assert.match(zh['items.subagentHint'], /所有后代/u)
+  assert.match(en['items.subagentHint'], /every descendant/iu)
+  assert.equal(zh['items.subagentRequired'], '子代理必读')
+  assert.equal(en['items.subagentRequired'], 'Required for subagents')
+  assert.match(zh['items.inheritedTitle'], /上级会话/u)
+  assert.match(en['items.inheritedTitle'], /parent Session/u)
   for (const removed of ['item.origin.user', 'item.origin.agent', 'item.origin.userHint', 'item.origin.agentHint', 'item.disabledHint', 'item.context.window', 'item.context.windowUnknown', 'item.via.auto', 'item.via.force', 'item.meta.pending', 'item.meta.disabled']) {
     assert.equal(Object.hasOwn(zh, removed), false, `${removed} is no longer shown per document`)
     assert.equal(Object.hasOwn(en, removed), false)
@@ -398,6 +407,10 @@ test('panel renders loading, status list, and both force buttons from host state
 
   const documentItems = collect(tree, node => node.type === 'div' && typeof node.props.key === 'string' && node.props.key.startsWith('d:\\project\\'))
   assert.equal(documentItems.length, 4)
+  const subagentToggles = collect(tree, node => node.type === 'button' && node.props.role === 'switch'
+    && typeof node.props['aria-label'] === 'string' && node.props['aria-label'].startsWith('items.subagentRequired'))
+  assert.equal(subagentToggles.length, 4, 'every local document row has a subagent-required switch')
+  assert.equal(subagentToggles.every(toggle => toggle.props['aria-checked'] === 'false' && toggle.props.disabled === false), true)
   for (const item of documentItems) {
     assert.equal(item.props.children.length, 2, 'a document row holds the text group and the action-button group')
     assert.equal(item.props.style.flexDirection, 'row')
@@ -648,6 +661,184 @@ test('panel refreshes automatically after agent-driven changes and keeps an unsa
   } finally {
     globalThis.fetch = originalFetch
   }
+})
+
+test('per-document subagent switch posts its own action and keeps the independent main requirement', async () => {
+  const state = {
+    ok: true,
+    editable: true,
+    sessionSwitchStorage: true,
+    config: { maxTotalBytes: 262144 },
+    session: {
+      id: 's1',
+      live: true,
+      status: 'idle',
+      scopeKind: 'project',
+      active: true,
+      ready: false,
+      blocking: true,
+      missingCount: 1,
+      pendingBytes: 12,
+      maxTotalBytes: 262144,
+      overLimit: false,
+      rootSessionId: 's1',
+      isSubagent: false,
+      projectRoot: { realRoot: 'D:\\project' },
+      items: [{
+        key: 'd:\\project\\agent.md',
+        configuredPath: 'agent.md',
+        displayPath: 'D:\\project\\agent.md',
+        relativePath: 'agent.md',
+        origin: 'agent',
+        status: 'pending',
+        valid: true,
+        bytes: 12,
+        disabled: false,
+        subagentRequired: false,
+      }],
+    },
+  }
+  const updatedState = structuredClone(state)
+  updatedState.session.items[0].subagentRequired = true
+  const updates = []
+  const mounted = mount(reactStub([state, { maxTotalBytes: '262144' }, false, null], updates))
+  const Panel = mounted.slots[0].component
+  const tree = Panel({ t: key => key, sessionId: 's1' })
+  const toggle = collect(tree, node => node.type === 'button' && node.props.role === 'switch'
+    && typeof node.props['aria-label'] === 'string' && node.props['aria-label'].startsWith('items.subagentRequired'))[0]
+  assert.equal(toggle.props['aria-checked'], 'false')
+  const originalFetch = globalThis.fetch
+  const requests = []
+  globalThis.fetch = async (url, init) => {
+    requests.push({ url: String(url), body: init?.body })
+    if (String(url) === '/api/required-reading.action') {
+      return { ok: true, status: 200, json: async () => ({ ok: true, subagentRequired: true }) }
+    }
+    return { ok: true, status: 200, json: async () => updatedState }
+  }
+  try {
+    toggle.props.onClick()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.equal(requests[0].url, '/api/required-reading.action')
+    const sent = JSON.parse(requests[0].body)
+    assert.equal(sent.action, 'setDocumentSubagentRequired')
+    assert.equal(sent.key, 'd:\\project\\agent.md')
+    assert.equal(sent.required, true)
+    assert.equal(sent.sessionId, 's1')
+    assert.equal(sent.disabled, undefined, 'the subagent switch does not reuse the main disabled action')
+    assert.ok(updates.some(update => update.index === 3 && update.value?.tone === 'ok' && update.value?.text === 'item.subagentEnabledNotice'))
+    assert.equal(requests[1].url, '/api/required-reading.state?sessionId=s1')
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('a subagent panel mirrors the main switch and shows inherited documents as read-only', () => {
+  const state = {
+    ok: true,
+    editable: true,
+    sessionSwitchStorage: true,
+    config: { maxTotalBytes: 262144 },
+    session: {
+      id: 'child-1',
+      live: true,
+      status: 'idle',
+      scopeKind: 'project',
+      active: true,
+      rootSessionId: 'root-1',
+      isSubagent: true,
+      ready: false,
+      blocking: true,
+      missingCount: 2,
+      pendingBytes: 19,
+      maxTotalBytes: 262144,
+      overLimit: false,
+      projectRoot: { realRoot: 'D:\\project' },
+      items: [{
+        key: 'd:\\project\\shared.md',
+        configuredPath: 'shared.md',
+        displayPath: 'D:\\project\\shared.md',
+        relativePath: 'shared.md',
+        origin: 'inherited',
+        status: 'pending',
+        valid: true,
+        bytes: 12,
+        disabled: false,
+        subagentRequired: true,
+      }, {
+        key: 'd:\\project\\child-extra.md',
+        configuredPath: 'D:\\project\\child-extra.md',
+        displayPath: 'D:\\project\\child-extra.md',
+        relativePath: 'child-extra.md',
+        origin: 'agent',
+        status: 'pending',
+        valid: true,
+        bytes: 7,
+        disabled: false,
+        subagentRequired: false,
+      }],
+    },
+  }
+  const mounted = mount(reactStub([state, { maxTotalBytes: '262144' }, false, null, 'pick', false, [], null, false]))
+  const Panel = mounted.slots[0].component
+  const zh = mounted.dictionaries['required-reading'].zh
+  const translatedText = key => zh[key] ?? key
+  const tree = Panel({ t: translatedText, sessionId: 'child-1' })
+  const switches = collect(tree, node => node.type === 'button' && node.props.role === 'switch')
+  const sessionSwitch = switches.find(node => node.props['aria-label'] === translatedText('session.switch'))
+  assert.ok(sessionSwitch)
+  assert.equal(sessionSwitch.props['aria-checked'], 'true')
+  assert.equal(sessionSwitch.props.disabled, true, 'a subagent mirrors the main switch instead of toggling independently')
+  assert.ok(JSON.stringify(tree).includes(translatedText('session.subagentHint')))
+  const documentSwitches = switches.filter(node => typeof node.props['aria-label'] === 'string'
+    && node.props['aria-label'].startsWith(translatedText('items.subagentRequired')))
+  assert.equal(documentSwitches.length, 2, 'inherited and child-local rows both show a switch')
+  const inheritedSwitch = documentSwitches.find(node => node.props['aria-label'].includes('shared.md'))
+  const localSwitch = documentSwitches.find(node => node.props['aria-label'].includes('child-extra.md'))
+  assert.equal(inheritedSwitch.props['aria-checked'], 'true')
+  assert.equal(inheritedSwitch.props.disabled, true)
+  assert.equal(localSwitch.props['aria-checked'], 'false')
+  assert.equal(localSwitch.props.disabled, false)
+
+  const sections = tree.props.children.filter(Boolean)
+  const inheritedPosition = sections.findIndex(section => JSON.stringify(section).includes(translatedText('items.inheritedTitle')))
+  const userPosition = sections.findIndex(section => JSON.stringify(section).includes(translatedText('items.userTitle')))
+  const agentPosition = sections.findLastIndex(section => JSON.stringify(section).includes(translatedText('items.agentTitle')))
+  assert.ok(inheritedPosition >= 0 && inheritedPosition < userPosition && userPosition < agentPosition,
+    `section positions: inherited=${inheritedPosition}, user=${userPosition}, agent=${agentPosition}`)
+  const inheritedSection = sections[inheritedPosition]
+  assert.ok(JSON.stringify(inheritedSection).includes(translatedText('items.inheritedNote')))
+  assert.equal(JSON.stringify(inheritedSection).includes('child-extra.md'), false)
+  const itemFor = key => collect(tree, node => node.type === 'div' && node.props.key === key)[0]
+  const inheritedActions = itemFor('d:\\project\\shared.md').props.children[1].props.children.filter(Boolean)
+  assert.deepEqual(inheritedActions.map(button => button.props.children[0]), [translatedText('items.viewFile'), translatedText('items.force')])
+  const localActions = itemFor('d:\\project\\child-extra.md').props.children[1].props.children.filter(Boolean)
+  assert.deepEqual(localActions.map(button => button.props.children[0]), [
+    translatedText('items.viewFile'),
+    translatedText('items.force'),
+    translatedText('items.disable'),
+    translatedText('items.removeAgent'),
+  ])
+  assert.ok(JSON.stringify(tree).includes(translatedText('config.agentDocs').replace('{count}', '1')))
+
+  const inheritedCandidate = {
+    kind: 'file',
+    path: 'shared.md',
+    selectable: true,
+    alreadyConfigured: false,
+    alreadyAgent: false,
+    alreadyInherited: true,
+    addPath: 'D:\\project\\shared.md',
+    relativePath: 'shared.md',
+  }
+  const pickerMount = mount(reactStub([state, { maxTotalBytes: '262144' }, false, null, 'pick', true, [inheritedCandidate], null, false]))
+  const PickerPanel = pickerMount.slots[0].component
+  const pickerZh = pickerMount.dictionaries['required-reading'].zh
+  const pickerTree = PickerPanel({ t: key => pickerZh[key] ?? key, sessionId: 'child-1' })
+  assert.ok(JSON.stringify(pickerTree).includes(pickerZh['picker.inherited']))
+  const inheritedButton = collect(pickerTree, node => node.type === 'button' && node.props.children?.[0] === pickerZh['picker.inheritedAction'])[0]
+  assert.ok(inheritedButton)
+  assert.equal(inheritedButton.props.disabled, true)
 })
 
 test('file picker supports arrow navigation, Enter selection, Tab directory drill, and Escape', async () => {
