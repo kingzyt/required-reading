@@ -1,7 +1,6 @@
 {
   "meta": {
     "title": "Required reading",
-    "description": "Open it from the right-side Start list. Each Session is off by default and owns its list. Subagents inherit neither the parent’s switch nor its list: while a parent is enabled, it must decide for every new child and assign that child its own list. Supports @ file lookup, a native file dialog, opening documents in DSH’s right sidebar, per-document disabling, calibrated per-document and total token estimates, and forced reading.",
-    "detail": "docs/DETAIL.md"
+    "description": "Open it from the right-side Start list. Each Session is off by default and owns its list. Subagents inherit neither the parent’s switch nor its list: while a parent is enabled, it must decide for every new child and assign that child its own list. Supports @ file lookup, a native file dialog, opening documents in DSH’s right sidebar, per-document disabling, calibrated per-document and total token estimates, and forced reading."
   }
 }
