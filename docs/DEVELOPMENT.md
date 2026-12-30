@@ -69,6 +69,16 @@
 
 本地条目的“子代理必读”开关使用 `role="switch"` 与 `aria-checked` 表达 `item.subagentRequired`；点击以 `setDocumentSubagentRequired` 动作提交 `required` 布尔值，不改变 `disabled`。继承条目的 `origin` 为 `inherited`、`subagentRequired` 为真，开关显示为选中且禁用，服务端同样拒绝对继承条目调用 `setDocumentDisabled` 或 `setDocumentSubagentRequired`。子代理面板顶部的总开关只读显示同步状态：客户端依据 `session.isSubagent` 禁止切换并显示 `session.subagentHint`，宿主 `setSessionActive` 也会以 HTTP 409 拒绝非根会话。继承公共条目由 `items.inheritedTitle` 分区标题和 `items.inheritedNote` 说明；搜索候选用 `alreadyInherited` 字段标出不能重复添加的公共文档。
 
+## 会话间快搬：复制全部路径与粘贴导入
+
+面板在状态通知与配置区之间有一个独立的“会话间快搬”板块。复制按钮完全在客户端工作：将当前快照 `items` 中 `disabled` 不为真的条目按页面顺序取出 `displayPath`，用换行符连接后调用浏览器 `window.navigator.clipboard.writeText`。因此复制的都是已验证条目的绝对路径，包括用户指定、Agent 补充和继承公共文档，但不包括已禁用条目，也不读取或改写任何后端记录。没有可用条目时只显示提示、不调用剪贴板；剪贴板不可用或拒绝时在通知区显示错误。复制不会改变清单、禁用标记或阅读回执。
+
+粘贴框是受控的 `textarea`，导入按钮通过现有动作路由发送 `{ action: 'importUserPaths', sessionId, text }`。宿主 `importPastedUserDocuments` 只读取当前 `sessionId` 的智能体；它按 CRLF/LF 分行、去掉每行首尾空白、忽略空行，并把整行成对的单引号或双引号去掉。一次最多 200 个非空路径、粘贴文本最多 128 KiB。分析或校验失败不是致命解析错误的情况按逐行结果处理，空文本、超限、数量超限或错误请求类型直接返回明确错误。
+
+宿主复用 `addUserDocuments`，通过 `{ maxPaths: 200, tolerateInvalid: true, reactivate: true }` 启用批量导入语义。搜索框、原生文件选择框和单条 `addUser` 动作仍沿用默认严格模式：最多 20 项、任一无效就整批拒绝。导入模式对每个候选按当前会话项目根目录解析并经过与普通添加相同的越界、敏感路径、普通文件、UTF-8、非空及大小检查；无效路径只记入 `skipped`，其余有效项继续处理，全部结果只在最后调用一次 `saveSessionList`，不会先写一半再报错。返回值是真正新增（含由 Agent 补充提升为用户指定）的 `added`、本次恢复启用的 `reactivated`，以及带原因的 `skipped`。
+
+导入语义有三类重要更新：目标中已经存在且被 `disabledDocuments` 标记的用户文档会从禁用集合移除并出现在 `reactivated`；已存在于 `agentDocuments` 的同一路径会加入 `documents`，再由 `reconcileAgentDocuments` 从 Agent 列表移除，完成用户指定提升；已经继承的公共路径直接跳过，不能通过粘贴创建重复的本地副本或被导入者覆盖公共来源。粘贴只写当前会话的 `documents` 与相关 `disabledDocuments` 清理，不修改其它会话、`agentDocuments` 的其它条目、`subagentDocuments` 公共标记或任何阅读回执。新增或恢复启用的文档此后与普通用户文档完全一致，下一次模型请求前按当前磁盘哈希检查并要求阅读。客户端根据 `added.length + reactivated.length` 报告导入数量；有跳过项时还在通知中列出原因，成功加入至少一项会清空粘贴框，全部跳过则保留文本便于修改。
+
 ## 面板自动刷新
 
 面板打开时先用一次 `GET /api/required-reading.state` 读取当前会话快照，之后不需要手动点“刷新状态”。客户端组件直接使用 DSH 侧栏插槽提供的两个标准信号：`useSession` 选择当前会话的 `running`，`useConversation` 选择 `snapshot.views.grouped('chat')?.entries`。会话从空闲进入运行、运行结束、或会话日志产生新的可见聊天条目时，这两个选择值会变化，组件的 `useEffect` 随即在后台重新读取同一个状态快照。自动注入必读文档、Agent 工具补充文档、执行强制重读以及完成压缩都属于这些可观察变化，所以面板里的待读、已读、已变更、已禁用或新增、移除条目会自动更新，无需用户先手动刷新。实现不使用定时轮询，也不直接读取其它插件的 DOM、样式或组件源码；`chat` 是 DSH 对话视图自己使用的公开可见条目分组。面板初次挂载时已有一次加载，因此自动刷新效果用 `useRef` 标记第一次执行并跳过，只处理后续信号变化。

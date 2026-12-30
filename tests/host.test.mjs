@@ -725,6 +725,67 @@ test('user documents add and remove immediately in the current Session; limit us
   assert.deepEqual(reloaded.sessionList().documents, [])
 })
 
+test('pasted paths import atomically into the user list with dedupe, reactivation, promotion, and per-line skips', async () => {
+  writeFileSync(join(root, 'paste-a.md'), 'paste A\n', 'utf8')
+  writeFileSync(join(root, 'paste b.md'), 'paste B\n', 'utf8')
+  writeFileSync(join(root, 'paste-disabled.md'), 'paste disabled\n', 'utf8')
+  writeFileSync(join(root, 'paste-agent.md'), 'paste agent\n', 'utf8')
+  const h = await harness({ documents: ['guide.md', 'paste-disabled.md'], maxTotalBytes: 8192 })
+  let state = (await h.getState()).body.session
+  const disabledKey = state.items.find(item => basename(item.displayPath) === 'paste-disabled.md').key
+  assert.equal((await h.act({ action: 'setDocumentDisabled', sessionId: h.agent.id, key: disabledKey, disabled: true })).status, 200)
+  assert.equal((await h.addDocs(['paste-agent.md'])).added.length, 1)
+  assert.deepEqual(h.sessionList().agentDocuments.map(value => basename(value)), ['paste-agent.md'])
+
+  const text = [
+    JSON.stringify('paste-a.md'),
+    '',
+    "  'paste b.md'  ",
+    'paste-a.md',
+    'paste-disabled.md',
+    'guide.md',
+    'paste-agent.md',
+    'missing-paste.md',
+    JSON.stringify(join(outside, 'not-in-project.md')),
+  ].join('\r\n')
+  const imported = await h.act({ action: 'importUserPaths', sessionId: h.agent.id, text })
+  assert.equal(imported.status, 200)
+  assert.equal(imported.body.ok, true)
+  assert.deepEqual(imported.body.added.map(value => basename(value)), ['paste-a.md', 'paste b.md', 'paste-agent.md'])
+  assert.deepEqual(imported.body.reactivated.map(value => basename(value)), ['paste-disabled.md'])
+  assert.equal(imported.body.skipped.length, 4)
+  assert.match(imported.body.skipped.join('\n'), /missing-paste\.md.*文件不存在/u)
+  assert.match(imported.body.skipped.join('\n'), /not-in-project\.md.*不在当前项目根目录内/u)
+  const stored = h.sessionList()
+  assert.deepEqual(stored.documents.map(value => basename(value)), ['guide.md', 'paste-disabled.md', 'paste-a.md', 'paste b.md', 'paste-agent.md'])
+  assert.deepEqual(stored.agentDocuments, [], 'the former agent addition is promoted to the user list')
+  assert.deepEqual(stored.disabledDocuments, [], 'the pasted disabled user document is reactivated')
+
+  state = (await h.getState()).body.session
+  const byName = new Map(state.items.map(item => [basename(item.displayPath), item]))
+  assert.equal(byName.get('paste-disabled.md').disabled, false)
+  assert.equal(byName.get('paste-disabled.md').status, 'pending')
+  assert.equal(byName.get('paste-agent.md').origin, 'user')
+  assert.equal(byName.has('missing-paste.md'), false)
+  assert.equal(byName.has('not-in-project.md'), false)
+
+  const beforeInvalid = JSON.stringify(h.sessionList())
+  const invalidOnly = await h.act({ action: 'importUserPaths', sessionId: h.agent.id, text: '\nmissing-only.md\n' })
+  assert.equal(invalidOnly.status, 200)
+  assert.deepEqual(invalidOnly.body.added, [])
+  assert.deepEqual(invalidOnly.body.reactivated, [])
+  assert.equal(invalidOnly.body.skipped.length, 1)
+  assert.equal(JSON.stringify(h.sessionList()), beforeInvalid, 'an all-invalid paste leaves the Session unchanged')
+  const empty = await h.act({ action: 'importUserPaths', sessionId: h.agent.id, text: ' \r\n\n' })
+  assert.equal(empty.status, 422)
+  assert.match(empty.body.error, /至少一个文档路径/u)
+  const tooMany = await h.act({ action: 'importUserPaths', sessionId: h.agent.id, text: 'guide.md\n'.repeat(201) })
+  assert.equal(tooMany.status, 422)
+  assert.match(tooMany.body.error, /最多导入 200/u)
+  const wrongType = await h.act({ action: 'importUserPaths', sessionId: h.agent.id, text: 42 })
+  assert.equal(wrongType.status, 400)
+})
+
 test('agent supplement tool adds only new readable documents and marks them as agent origin', async () => {
   const extraPath = join(root, 'extra.md')
   writeFileSync(extraPath, 'extra body\n', 'utf8')

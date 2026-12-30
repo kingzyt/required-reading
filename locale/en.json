@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Required reading",
-    "description": "Open it from the right-side Start list. Each top-level Session is off by default. Its switch controls all descendant subagents together. Documents marked “Required for subagents” in the main list are shared by every descendant, while each subagent has its own extra list that starts empty. Supports @ file lookup, a native file dialog, DSH sidebar viewing, per-document disabling, token estimates, and forced reading."
+    "description": "Open it from the right-side Start list. Each top-level Session is off by default. Its switch controls all descendant subagents together. Documents marked “Required for subagents” in the main list are shared by every descendant, while each subagent has its own extra list that starts empty. Supports @ file lookup, a native file dialog, DSH sidebar viewing, per-document disabling, token estimates, forced reading, and copying or pasting required-document paths between Sessions."
   }
 }

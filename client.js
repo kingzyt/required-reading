@@ -95,6 +95,23 @@ window.__ModuleLoader__.load({
       'config.title': '配置',
       'config.hint': '添加、移除或禁用文档只作用于当前会话并立即保存；单次注入上限是全局设置，修改后点“保存上限”。',
       'config.agentDocs': '当前会话的 Agent 补充文档：{count} 份。它们与用户清单分开保存在本会话记录里，可在下方列表逐项移除。',
+      'transfer.title': '会话间快搬',
+      'transfer.copyLabel': '复制必读文档路径',
+      'transfer.copyHint': '把当前会话已启用的 {count} 份必读文档绝对路径复制为纯文本，每行一个；不含已禁用文档。',
+      'transfer.copy': '复制全部路径',
+      'transfer.copyNone': '当前没有已启用的必读文档可复制。',
+      'transfer.copied': '已复制 {count} 份必读文档的绝对路径。',
+      'transfer.copyFailed': '复制路径失败：{error}',
+      'transfer.clipboardUnavailable': '浏览器剪贴板不可用。',
+      'transfer.pasteLabel': '粘贴文档路径',
+      'transfer.pastePlaceholder': '每行粘贴一个文档路径；支持绝对路径或相对当前项目根目录的路径。',
+      'transfer.pasteHint': '导入的路径会立即加入当前会话的“用户指定必读文档”：已禁用的已有条目会重新启用，重复项、不可读或已继承的路径会跳过并说明原因，不修改其它会话。',
+      'transfer.paste': '导入为必读文档',
+      'transfer.empty': '请先粘贴至少一个文档路径。',
+      'transfer.imported': '已加入或恢复启用 {count} 份必读文档。',
+      'transfer.importedPartial': '已加入或恢复启用 {count} 份，跳过 {skipped} 份：{details}',
+      'transfer.notImported': '没有加入任何文档：{details}',
+      'transfer.importFailed': '导入失败：{error}',
       'picker.title': '搜索并添加文档（DSH @ 文件查找）',
       'picker.placeholder': '输入文件名或路径；留空列出工作区文件',
       'picker.hint': '候选悬浮在搜索框上方，来自 DSH 的 @ 文件查找服务。目录可点进去继续筛选；点击文件会立即加入用户清单。若 @ 查找当前不可用，可点行末“选择文件…”打开系统文件选择对话框。',
@@ -203,6 +220,23 @@ window.__ModuleLoader__.load({
       'config.title': 'Configuration',
       'config.hint': 'Adding, removing, or disabling a document affects only the current Session and saves immediately. The per-injection limit is global and uses “Save limit”.',
       'config.agentDocs': 'Agent-added documents in this Session: {count}. They are stored with this Session separately from your user list and can be removed one by one below.',
+      'transfer.title': 'Move required documents between Sessions',
+      'transfer.copyLabel': 'Copy required document paths',
+      'transfer.copyHint': 'Copies the absolute paths of this Session’s {count} enabled required document(s) as plain text, one per line. Disabled documents are excluded.',
+      'transfer.copy': 'Copy all paths',
+      'transfer.copyNone': 'There are no enabled required documents to copy.',
+      'transfer.copied': 'Copied the absolute paths of {count} required document(s).',
+      'transfer.copyFailed': 'Could not copy paths: {error}',
+      'transfer.clipboardUnavailable': 'The browser clipboard is unavailable.',
+      'transfer.pasteLabel': 'Paste document paths',
+      'transfer.pastePlaceholder': 'Paste one document path per line; absolute paths or paths relative to the current project root are accepted.',
+      'transfer.pasteHint': 'Imported paths join this Session’s user-specified required documents immediately. Previously disabled user entries are re-enabled; duplicates, unreadable paths, and inherited entries are skipped with reasons. Other Sessions are unchanged.',
+      'transfer.paste': 'Import as required documents',
+      'transfer.empty': 'Paste at least one document path first.',
+      'transfer.imported': 'Added or re-enabled {count} required document(s).',
+      'transfer.importedPartial': 'Added or re-enabled {count}; skipped {skipped}: {details}',
+      'transfer.notImported': 'Nothing was added: {details}',
+      'transfer.importFailed': 'Import failed: {error}',
       'picker.title': 'Search and add documents (DSH @ file lookup)',
       'picker.placeholder': 'Type a file name or path; leave empty to list workspace files',
       'picker.hint': 'Candidates float above the search box and come from DSH’s @ file lookup service. Directories narrow the search; clicking a file adds it to your user list immediately. If @ lookup is unavailable, use “Choose files…” at the end of this row for the native file dialog.',
@@ -321,6 +355,12 @@ window.__ModuleLoader__.load({
       notice: (tone) => ({ fontSize: 12, color: tone === 'error' ? color.error : tone === 'ok' ? color.success : color.muted, flex: '0 0 auto', padding: '2px 0' }),
       column: { display: 'flex', flexDirection: 'column', gap: 5 },
       input: { width: 116, padding: '4px 8px', borderRadius: 6, border: `1px solid ${color.border}`, background: color.inset, color: color.label, fontSize: 12 },
+      pasteTextarea: {
+        width: '100%', minHeight: 70, resize: 'vertical', padding: '6px 8px', borderRadius: 7,
+        border: `1px solid ${color.borderStrong}`, background: color.inset, color: color.label,
+        fontFamily: 'ui-monospace, SFMono-Regular, Consolas, monospace', fontSize: 11.5,
+        lineHeight: 1.5, boxSizing: 'border-box', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere',
+      },
       searchBox: { position: 'relative', width: '100%' },
       searchRow: { display: 'flex', alignItems: 'center', gap: 6, width: '100%' },
       searchPrefix: { width: 26, height: 30, display: 'flex', alignItems: 'center', justifyContent: 'center', borderRadius: 7, background: color.inset, border: `1px solid ${color.border}`, color: color.brand, fontWeight: 700, fontSize: 15, boxSizing: 'border-box', flex: '0 0 auto' },
@@ -402,6 +442,7 @@ window.__ModuleLoader__.load({
       const [searchError, setSearchError] = React.useState(null)
       const [searchBusy, setSearchBusy] = React.useState(false)
       const [activeIndex, setActiveIndex] = React.useState(-1)
+      const [pasteText, setPasteText] = React.useState('')
       const requestSequence = React.useRef(0)
       const autoRefreshArmed = React.useRef(false)
 
@@ -727,6 +768,9 @@ window.__ModuleLoader__.load({
       const summaryTone = live && active && session.scopeKind === 'project' && !session.ready ? 'warn' : 'normal'
       const items = session?.items ?? []
       const enabledItems = items.filter(item => !item.disabled)
+      const copyPaths = enabledItems
+        .map(item => item.displayPath)
+        .filter(item => typeof item === 'string' && item.length > 0)
       const contextWindow = Number.isFinite(session?.tokenUsage?.contextWindow) && session.tokenUsage.contextWindow > 0
         ? session.tokenUsage.contextWindow
         : null
@@ -744,6 +788,55 @@ window.__ModuleLoader__.load({
       const inheritedItems = items.filter(item => item.origin === 'inherited')
       const userItems = items.filter(item => item.origin === 'user')
       const agentItems = items.filter(item => item.origin === 'agent')
+
+      const copyAllPaths = async () => {
+        if (copyPaths.length === 0) {
+          setNotice({ tone: 'normal', text: t('transfer.copyNone') })
+          return
+        }
+        try {
+          const clipboard = window.navigator?.clipboard
+          if (typeof clipboard?.writeText !== 'function') throw new Error(t('transfer.clipboardUnavailable'))
+          await clipboard.writeText(copyPaths.join('\n'))
+          setNotice({ tone: 'ok', text: format(t('transfer.copied'), { count: copyPaths.length }) })
+        } catch (error) {
+          setNotice({ tone: 'error', text: format(t('transfer.copyFailed'), { error: String(error?.message ?? error) }) })
+        }
+      }
+
+      const importPastedPaths = async () => {
+        if (pasteText.trim() === '') {
+          setNotice({ tone: 'normal', text: t('transfer.empty') })
+          return
+        }
+        setBusy(true)
+        try {
+          const result = await post({ action: 'importUserPaths', text: pasteText })
+          const added = Array.isArray(result.added) ? result.added : []
+          const reactivated = Array.isArray(result.reactivated) ? result.reactivated : []
+          const skipped = Array.isArray(result.skipped) ? result.skipped : []
+          const count = added.length + reactivated.length
+          const details = skipped.join('；')
+          if (count === 0) {
+            setNotice(skipped.length > 0
+              ? { tone: 'error', text: format(t('transfer.notImported'), { details }) }
+              : { tone: 'normal', text: t('transfer.empty') })
+          } else if (skipped.length > 0) {
+            setNotice({
+              tone: 'normal',
+              text: format(t('transfer.importedPartial'), { count, skipped: skipped.length, details }),
+            })
+          } else {
+            setNotice({ tone: 'ok', text: format(t('transfer.imported'), { count }) })
+          }
+          if (count > 0) setPasteText('')
+          await load()
+        } catch (error) {
+          setNotice({ tone: 'error', text: format(t('transfer.importFailed'), { error: String(error?.message ?? error) }) })
+        } finally {
+          setBusy(false)
+        }
+      }
 
       const renderDocumentItem = (item, index) => {
         const tokenCount = !item.disabled && Number.isFinite(item.contextTokens) && item.contextTokens > 0
@@ -870,6 +963,39 @@ window.__ModuleLoader__.load({
             : null),
 
         notice === null ? null : h('div', { role: 'status', style: styles.notice(notice.tone) }, notice.text),
+
+        h('div', { style: styles.section },
+          h('div', { style: styles.sectionTitle }, t('transfer.title')),
+          h('div', { style: styles.row },
+            h('div', { style: styles.grow },
+              h('span', { style: styles.label }, t('transfer.copyLabel')),
+              h('span', { style: styles.hint }, format(t('transfer.copyHint'), { count: copyPaths.length }))),
+            h('button', {
+              type: 'button',
+              disabled: busy || !live,
+              onClick: () => { void copyAllPaths() },
+              style: styles.button(false, busy || !live),
+            }, t('transfer.copy'))),
+          h('label', { style: styles.column },
+            h('span', { style: styles.label }, t('transfer.pasteLabel')),
+            h('textarea', {
+              'aria-label': t('transfer.pasteLabel'),
+              rows: 3,
+              placeholder: t('transfer.pastePlaceholder'),
+              value: pasteText,
+              disabled: busy || !live,
+              spellCheck: false,
+              style: styles.pasteTextarea,
+              onChange: (event) => { setPasteText(event.target.value) },
+            })),
+          h('div', { style: styles.row },
+            h('span', { style: { ...styles.hint, flex: '1 1 260px' } }, t('transfer.pasteHint')),
+            h('button', {
+              type: 'button',
+              disabled: busy || !live,
+              onClick: () => { void importPastedPaths() },
+              style: styles.button(false, busy || !live),
+            }, t('transfer.paste')))),
 
         h('div', { style: styles.section },
           h('div', { style: styles.sectionTitle }, t('config.title')),

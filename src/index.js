@@ -56,6 +56,8 @@ const CHILD_POLICY_TOOL_NAME = 'required_reading_child'
 const CHILD_NAME_PATTERN = /^[a-z][a-z0-9-]{0,31}$/u
 const ALLOWED_WHILE_PENDING = new Set(['ask_user_question', ADD_TOOL_NAME])
 const RECORD_VERSION = 4
+const PASTE_MAX_PATHS = 200
+const PASTE_MAX_TEXT_BYTES = 128 * 1024
 /**
  * Provider measurements on this installation were about 2.4 times DSH's fixed
  * per-four-characters text heuristic. Both the node price of an injected
@@ -767,13 +769,13 @@ export async function apply(ctx, rawConfig = {}) {
   }
 
   /**
-   * Add user-owned documents (from file lookup or the native picker) to the
-   * current Session only. Paths are stored as absolute canonical paths;
-   * evaluation exposes entries inside that Session's project.
+   * Add user-owned documents (from file lookup, paste import, or the native
+   * picker) to the current Session only. Paths are stored as absolute
+   * canonical paths; evaluation exposes entries inside its project.
    */
-  async function addUserDocuments(agent, rawPaths) {
-    if (!Array.isArray(rawPaths) || rawPaths.length === 0 || rawPaths.length > 20) {
-      throw new Error('要添加的文档路径数量必须在 1 到 20 之间。')
+  async function addUserDocuments(agent, rawPaths, { maxPaths = 20, tolerateInvalid = false, reactivate = false } = {}) {
+    if (!Array.isArray(rawPaths) || rawPaths.length === 0 || rawPaths.length > maxPaths) {
+      throw new Error(`要添加的文档路径数量必须在 1 到 ${maxPaths} 之间。`)
     }
     if (rawPaths.some(value => typeof value !== 'string' || value.trim() === '')) {
       throw new Error('文档路径必须是非空字符串。')
@@ -789,45 +791,75 @@ export async function apply(ctx, rawConfig = {}) {
     const inheritedKeys = new Set(inheritedDocumentsFor(sessionId))
     const existingEntries = resolveDocuments({ ...currentOptions, agentDocuments: [] }, freshScope.root)
     const existingKeys = new Set(existingEntries.map(entry => entry.key))
+    const disabledKeys = new Set(currentList.disabledDocuments)
     const additions = []
+    const reactivated = []
     const skipped = []
     const requestedKeys = new Set()
+    const reactivatedKeys = new Set()
     for (const raw of rawPaths) {
       const trimmed = raw.trim()
       const resolved = resolveAgentCandidate(trimmed, freshScope.root)
-      if (resolved.ok === false) throw new Error(`不能添加 ${trimmed}：${resolved.message}`)
+      if (resolved.ok === false) {
+        if (tolerateInvalid) {
+          skipped.push(`${trimmed}（${resolved.message}）`)
+          continue
+        }
+        throw new Error(`不能添加 ${trimmed}：${resolved.message}`)
+      }
       const inspected = inspectDocument(resolved, options.maxTotalBytes)
-      if (inspected.ok === false) throw new Error(`不能添加 ${trimmed}：${inspected.message}`)
+      if (inspected.ok === false) {
+        if (tolerateInvalid) {
+          skipped.push(`${trimmed}（${inspected.message}）`)
+          continue
+        }
+        throw new Error(`不能添加 ${trimmed}：${inspected.message}`)
+      }
       if (inheritedKeys.has(inspected.key)) {
         skipped.push(`${trimmed}（已由上级会话指定给子代理必读，无需重复添加）`)
         continue
       }
-      if (existingKeys.has(inspected.key) || requestedKeys.has(inspected.key)) {
+      if (existingKeys.has(inspected.key)) {
+        if (reactivate && disabledKeys.has(inspected.key) && !requestedKeys.has(inspected.key)) {
+          reactivated.push(inspected.displayPath)
+          reactivatedKeys.add(inspected.key)
+          requestedKeys.add(inspected.key)
+        } else {
+          skipped.push(`${trimmed}（已在用户清单）`)
+        }
+        continue
+      }
+      if (requestedKeys.has(inspected.key)) {
         skipped.push(`${trimmed}（已在用户清单）`)
         continue
       }
       requestedKeys.add(inspected.key)
       additions.push(inspected.displayPath)
+      if (reactivate && disabledKeys.has(inspected.key)) reactivatedKeys.add(inspected.key)
     }
-    if (additions.length > 0) {
+    if (additions.length > 0 || reactivated.length > 0) {
       const nextOptions = { ...currentOptions, documents: [...currentList.documents, ...additions] }
       const nextAgentDocuments = reconcileAgentDocuments(
         currentList.agentDocuments,
         nextOptions,
         freshScope.root.realRoot,
       )
-      outcome = { added: additions, skipped }
+      outcome = { added: additions, skipped, ...reactivate ? { reactivated } : {} }
       saveSessionList(sessionId, {
         ...currentList,
         documents: nextOptions.documents,
         agentDocuments: nextAgentDocuments,
+        ...reactivate
+          ? { disabledDocuments: currentList.disabledDocuments.filter(key => !reactivatedKeys.has(key)) }
+          : {},
       })
     } else {
-      outcome = { added: [], skipped }
+      outcome = { added: [], skipped, ...reactivate ? { reactivated: [] } : {} }
     }
-    if (outcome.added.length > 0) {
+    if (outcome.added.length > 0 || outcome.reactivated?.length > 0) {
       ctx.logger?.info?.(
-        `required-reading: user added required documents for session ${String(agent.session.id)}: ${outcome.added.join(', ')}`,
+        `required-reading: user imported required documents for session ${String(agent.session.id)}: `
+        + `${outcome.added.join(', ')}${outcome.reactivated?.length ? `; reactivated: ${outcome.reactivated.join(', ')}` : ''}`,
       )
     }
     return outcome
@@ -847,6 +879,51 @@ export async function apply(ctx, rawConfig = {}) {
     }
     try {
       const outcome = await addUserDocuments(agent, [body.path])
+      return jsonResponse({ ok: true, ...outcome })
+    } catch (error) {
+      return jsonResponse({ ok: false, error: describeError(error) }, 422)
+    }
+  }
+
+  function parsePastedPaths(text) {
+    if (typeof text !== 'string') throw new Error('text 必须是包含文档路径的字符串。')
+    if (Buffer.byteLength(text, 'utf8') > PASTE_MAX_TEXT_BYTES) {
+      throw new Error(`一次粘贴的文本不能超过 ${PASTE_MAX_TEXT_BYTES} 字节。`)
+    }
+    const paths = []
+    for (const rawLine of text.split(/\r?\n/u)) {
+      let value = rawLine.trim()
+      if (value.length === 0) continue
+      if ((value.startsWith('"') && value.endsWith('"'))
+        || (value.startsWith("'") && value.endsWith("'"))) {
+        value = value.slice(1, -1).trim()
+      }
+      if (value.length > 0) paths.push(value)
+    }
+    if (paths.length === 0) throw new Error('请先粘贴至少一个文档路径。')
+    if (paths.length > PASTE_MAX_PATHS) throw new Error(`一次最多导入 ${PASTE_MAX_PATHS} 个文档路径。`)
+    return paths
+  }
+
+  async function importPastedUserDocuments(body) {
+    const sessionId = body?.sessionId
+    if (typeof sessionId !== 'string' || sessionId.length === 0) {
+      return jsonResponse({ ok: false, error: '缺少 sessionId。' }, 400)
+    }
+    if (typeof body?.text !== 'string') {
+      return jsonResponse({ ok: false, error: '缺少要粘贴的文档路径文本。' }, 400)
+    }
+    const agent = ctx.agents.get(sessionId)
+    if (agent === undefined) {
+      return jsonResponse({ ok: false, error: '这个会话当前没有加载。' }, 404)
+    }
+    try {
+      const rawPaths = parsePastedPaths(body.text)
+      const outcome = await addUserDocuments(agent, rawPaths, {
+        maxPaths: PASTE_MAX_PATHS,
+        tolerateInvalid: true,
+        reactivate: true,
+      })
       return jsonResponse({ ok: true, ...outcome })
     } catch (error) {
       return jsonResponse({ ok: false, error: describeError(error) }, 422)
@@ -1402,6 +1479,7 @@ export async function apply(ctx, rawConfig = {}) {
             if (body?.action === 'saveLimit') return await saveMaxTotalBytes(body)
             if (body?.action === 'session') return setSessionActive(body)
             if (body?.action === 'force') return forceRead(body)
+            if (body?.action === 'importUserPaths') return await importPastedUserDocuments(body)
             if (body?.action === 'addUser') return await addUserDocumentAction(body)
             if (body?.action === 'removeUser') return await removeUserDocument(body)
             if (body?.action === 'removeAgent') return await removeAgentDocument(body)

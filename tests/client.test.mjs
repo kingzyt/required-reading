@@ -234,6 +234,13 @@ test('client registers its module, bilingual dictionaries, and one right sidebar
   assert.equal(en['items.subagentRequired'], 'Required for subagents')
   assert.match(zh['items.inheritedTitle'], /上级会话/u)
   assert.match(en['items.inheritedTitle'], /parent Session/u)
+  for (const key of ['transfer.title', 'transfer.copy', 'transfer.copied', 'transfer.copyFailed', 'transfer.paste', 'transfer.pastePlaceholder', 'transfer.pasteHint', 'transfer.imported', 'transfer.importedPartial', 'transfer.notImported', 'transfer.importFailed']) {
+    assert.equal(typeof zh[key], 'string')
+    assert.equal(typeof en[key], 'string')
+  }
+  assert.equal(zh['transfer.copy'], '复制全部路径')
+  assert.equal(zh['transfer.paste'], '导入为必读文档')
+  assert.equal(en['transfer.copy'], 'Copy all paths')
   for (const removed of ['item.origin.user', 'item.origin.agent', 'item.origin.userHint', 'item.origin.agentHint', 'item.disabledHint', 'item.context.window', 'item.context.windowUnknown', 'item.via.auto', 'item.via.force', 'item.meta.pending', 'item.meta.disabled']) {
     assert.equal(Object.hasOwn(zh, removed), false, `${removed} is no longer shown per document`)
     assert.equal(Object.hasOwn(en, removed), false)
@@ -383,7 +390,10 @@ test('panel renders loading, status list, and both force buttons from host state
   assert.equal(text.includes('"width":"85%"'), false)
   assert.equal(text.includes('"width":"60%"'), false)
   assert.equal(text.includes('"width":"25%"'), false)
-  assert.equal(text.includes('"textarea"'), false)
+  const pasteAreas = collect(tree, node => node.type === 'textarea')
+  assert.equal(pasteAreas.length, 1, 'the panel has exactly one paste box for document paths')
+  assert.equal(pasteAreas[0].props.placeholder, 'transfer.pastePlaceholder')
+  assert.equal(pasteAreas[0].props['aria-label'], 'transfer.pasteLabel')
   assert.equal(text.includes('config.roots'), false)
   assert.equal(text.includes('config.docs'), false)
   assert.ok(text.includes('"position":"absolute"'))
@@ -658,6 +668,189 @@ test('panel refreshes automatically after agent-driven changes and keeps an unsa
     await new Promise(resolve => setTimeout(resolve, 0))
     assert.equal(requests.length, 3, 'the end of the running interval also refreshes the panel')
     assert.equal(numberInput().props.value, '999')
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('copy button copies only enabled required document absolute paths one per line', async () => {
+  const state = {
+    ok: true,
+    editable: true,
+    sessionSwitchStorage: true,
+    config: { maxTotalBytes: 262144 },
+    session: {
+      id: 's1',
+      live: true,
+      status: 'idle',
+      scopeKind: 'project',
+      active: true,
+      ready: false,
+      blocking: true,
+      missingCount: 2,
+      pendingBytes: 12,
+      maxTotalBytes: 262144,
+      overLimit: false,
+      projectRoot: { realRoot: 'D:\\project' },
+      items: [{
+        key: 'd:\\project\\guide.md', configuredPath: 'guide.md', displayPath: 'D:\\project\\guide.md', relativePath: 'guide.md',
+        origin: 'user', status: 'read', valid: true, bytes: 32330, disabled: false,
+      }, {
+        key: 'd:\\project\\missing.md', configuredPath: 'missing.md', displayPath: 'D:\\project\\missing.md', relativePath: 'missing.md',
+        origin: 'user', status: 'unreadable', valid: false, disabled: false, message: '文件不存在',
+      }, {
+        key: 'd:\\project\\paused.md', configuredPath: 'paused.md', displayPath: 'D:\\project\\paused.md', relativePath: 'paused.md',
+        origin: 'user', status: 'disabled', valid: true, bytes: 10, disabled: true,
+      }, {
+        key: 'd:\\project\\extra.md', configuredPath: 'extra.md', displayPath: 'D:\\project\\extra.md', relativePath: 'extra.md',
+        origin: 'agent', status: 'pending', valid: true, bytes: 12, disabled: false,
+      }],
+    },
+  }
+  const updates = []
+  const mounted = mount(reactStub([state, { maxTotalBytes: '262144' }, false, null], updates))
+  const Panel = mounted.slots[0].component
+  const zh = mounted.dictionaries['required-reading'].zh
+  const t = key => zh[key] ?? key
+  const tree = Panel({ t, sessionId: 's1' })
+  assert.ok(JSON.stringify(tree).includes('把当前会话已启用的 3 份必读文档绝对路径'))
+  const copyButton = collect(tree, node => node.type === 'button' && node.props.children?.[0] === zh['transfer.copy'])[0]
+  assert.ok(copyButton)
+  assert.equal(copyButton.props.disabled, false)
+  const originalNavigator = globalThis.window.navigator
+  try {
+    const written = []
+    globalThis.window.navigator = { clipboard: { writeText: async value => { written.push(value) } } }
+    copyButton.props.onClick()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.deepEqual(written, ['D:\\project\\guide.md\nD:\\project\\missing.md\nD:\\project\\extra.md'])
+    assert.equal(written[0].includes('paused.md'), false, 'disabled documents are not copied')
+    const copiedNotice = updates.findLast(update => update.index === 3)
+    assert.equal(copiedNotice.value.tone, 'ok')
+    assert.equal(copiedNotice.value.text, zh['transfer.copied'].replace('{count}', '3'))
+
+    const emptyState = structuredClone(state)
+    emptyState.session.items = []
+    const emptyUpdates = []
+    const emptyMount = mount(reactStub([emptyState, { maxTotalBytes: '262144' }, false, null], emptyUpdates))
+    const EmptyPanel = emptyMount.slots[0].component
+    const emptyZh = emptyMount.dictionaries['required-reading'].zh
+    const emptyTree = EmptyPanel({ t: key => emptyZh[key] ?? key, sessionId: 's1' })
+    const emptyCopy = collect(emptyTree, node => node.type === 'button' && node.props.children?.[0] === emptyZh['transfer.copy'])[0]
+    emptyCopy.props.onClick()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.equal(written.length, 1, 'an empty list does not call the clipboard')
+    const emptyNotice = emptyUpdates.findLast(update => update.index === 3)
+    assert.equal(emptyNotice.value.tone, 'normal')
+    assert.equal(emptyNotice.value.text, emptyZh['transfer.copyNone'])
+
+    globalThis.window.navigator = {}
+    updates.length = 0
+    copyButton.props.onClick()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const failedNotice = updates.findLast(update => update.index === 3)
+    assert.equal(failedNotice.value.tone, 'error')
+    assert.ok(failedNotice.value.text.includes(zh['transfer.clipboardUnavailable']))
+  } finally {
+    if (originalNavigator === undefined) delete globalThis.window.navigator
+    else globalThis.window.navigator = originalNavigator
+  }
+})
+
+test('paste box imports text through the host action and reports imported and skipped counts', async () => {
+  const state = {
+    ok: true,
+    editable: true,
+    sessionSwitchStorage: true,
+    config: { maxTotalBytes: 262144 },
+    session: {
+      id: 's1',
+      live: true,
+      status: 'idle',
+      scopeKind: 'project',
+      active: true,
+      ready: false,
+      blocking: true,
+      missingCount: 1,
+      pendingBytes: 12,
+      maxTotalBytes: 262144,
+      overLimit: false,
+      projectRoot: { realRoot: 'D:\\project' },
+      items: [],
+    },
+  }
+  const draft = { maxTotalBytes: '262144' }
+  const pasteInitial = '"paste-a.md"\n\npaste-b.md\nmissing.md'
+  const updates = []
+  const mounted = mount(reactStub([
+    state, draft, false, null, '', false, [], null, false, 0, pasteInitial,
+  ], updates))
+  const Panel = mounted.slots[0].component
+  const zh = mounted.dictionaries['required-reading'].zh
+  const t = key => zh[key] ?? key
+  const tree = Panel({ t, sessionId: 's1' })
+  const textarea = collect(tree, node => node.type === 'textarea')[0]
+  assert.equal(textarea.props.rows, 3)
+  assert.equal(textarea.props.value, pasteInitial)
+  assert.equal(textarea.props.placeholder, zh['transfer.pastePlaceholder'])
+  assert.equal(textarea.props.disabled, false)
+  textarea.props.onChange({ target: { value: 'changed draft' } })
+  assert.deepEqual(updates.findLast(update => update.index === 10), { index: 10, value: 'changed draft' })
+  updates.length = 0
+  const importButton = collect(tree, node => node.type === 'button' && node.props.children?.[0] === zh['transfer.paste'])[0]
+  assert.ok(importButton)
+  assert.equal(importButton.props.disabled, false)
+
+  const originalFetch = globalThis.fetch
+  const requests = []
+  globalThis.fetch = async (url, init) => {
+    requests.push({ url: String(url), init })
+    if (String(url) === '/api/required-reading.action') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          added: ['D:\\project\\paste-a.md', 'D:\\project\\paste-b.md'],
+          reactivated: ['D:\\project\\guide.md'],
+          skipped: ['missing.md（文件不存在）'],
+        }),
+      }
+    }
+    return { ok: true, status: 200, json: async () => state }
+  }
+  try {
+    importButton.props.onClick()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.equal(requests[0].url, '/api/required-reading.action')
+    const sent = JSON.parse(requests[0].init.body)
+    assert.equal(sent.action, 'importUserPaths')
+    assert.equal(sent.sessionId, 's1')
+    assert.equal(sent.text, pasteInitial)
+    assert.ok(requests.some(request => request.url === '/api/required-reading.state?sessionId=s1'))
+    assert.ok(updates.some(update => update.index === 10 && update.value === ''), 'a successful import clears the paste box')
+    const expected = zh['transfer.importedPartial']
+      .replace('{count}', '3')
+      .replace('{skipped}', '1')
+      .replace('{details}', 'missing.md（文件不存在）')
+    const notice = updates.findLast(update => update.index === 3)
+    assert.equal(notice.value.tone, 'normal')
+    assert.equal(notice.value.text, expected)
+    assert.equal(notice.value.text, '已加入或恢复启用 3 份，跳过 1 份：missing.md（文件不存在）')
+
+    const emptyUpdates = []
+    const emptyMount = mount(reactStub([
+      state, draft, false, null, '', false, [], null, false, 0, '   ',
+    ], emptyUpdates))
+    const EmptyPanel = emptyMount.slots[0].component
+    const emptyZh = emptyMount.dictionaries['required-reading'].zh
+    const emptyTree = EmptyPanel({ t: key => emptyZh[key] ?? key, sessionId: 's1' })
+    const emptyButton = collect(emptyTree, node => node.type === 'button' && node.props.children?.[0] === emptyZh['transfer.paste'])[0]
+    const requestCount = requests.length
+    emptyButton.props.onClick()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.equal(requests.length, requestCount, 'blank paste does not call the host')
+    assert.equal(emptyUpdates.findLast(update => update.index === 3).value.text, emptyZh['transfer.empty'])
   } finally {
     globalThis.fetch = originalFetch
   }
